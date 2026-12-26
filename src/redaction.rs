@@ -1,0 +1,717 @@
+//! Mandatory pre-egress redaction powered by the Verus-verified `oms-redaction-kernel`.
+//!
+//! Every outbound share snapshot, collab transcript page, and replicated collab frame
+//! passes through [`PayloadRedactor`] BEFORE encryption or transmission (`CS-55`).
+//! Explicit caller-registered secrets and built-in well-known credential patterns
+//! (API keys, bearer/basic tokens with arbitrary horizontal whitespace, JWTs, PEM
+//! private keys of any size, embedded URL credentials, and URL `#fragment` keys) are
+//! compiled into [`oms_redaction_kernel::LiteralRule`] entries and scrubbed through
+//! [`oms_redaction_kernel::redact_multi_whole_exec`] in bounded passes. If detected
+//! secrets cannot be completely scrubbed within the hard pass/span limits, redaction
+//! fails closed with [`CollabError::RedactionFailed`].
+
+use std::fmt;
+
+use oms_redaction_kernel::{
+    LiteralRule, RedactionKernelError, VerifiedMultiLiteralRedactor, redact_multi_whole_exec,
+};
+use serde_json::Value;
+use zeroize::Zeroizing;
+
+use crate::error::CollabError;
+
+/// Canonical replacement token emitted by pre-egress redaction.
+pub const REDACTED_MARKER: &str = "[REDACTED]";
+
+/// Minimum secret literal byte length eligible for literal redaction (`CS-55`).
+pub const MIN_REDACTED_SECRET_BYTES: usize = 8;
+
+/// Hard upper bound on literal rules processed per `oms-redaction-kernel` pass (`CS-37`).
+pub const MAX_REDACTION_RULES: usize = 256;
+
+/// Hard upper bound on a single redaction pattern length in bytes (`CS-37`).
+pub const MAX_REDACTION_PATTERN_BYTES: usize = 4096;
+
+/// Maximum bounded built-in detection passes executed per payload before failing closed (`CS-37`).
+pub const MAX_BUILTIN_REDACTION_PASSES: usize = 16;
+
+/// Maximum single detected secret span size chunked across kernel rules (`64 KiB`, `CS-37`).
+pub const MAX_CHUNKED_SECRET_SPAN_BYTES: usize = 64 * 1024;
+
+/// Maximum JSON nesting depth traversed during structured redaction (`CS-37`).
+pub const MAX_JSON_REDACT_DEPTH: usize = 256;
+
+/// Result of a redaction pass, pairing the scrubbed value with whether any secret was replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedactionOutput<T> {
+    /// Scrubbed payload safe for sealing or emission.
+    pub value: T,
+    /// `true` when one or more literal rules matched and modified the payload.
+    pub redacted: bool,
+}
+
+#[derive(Clone)]
+struct SecretLiteralRule {
+    pattern: Zeroizing<Vec<u8>>,
+    replacement: Vec<u8>,
+}
+
+/// Mandatory pre-egress payload redactor backed by `oms-redaction-kernel`.
+///
+/// Explicit secret literals are zeroized on drop and redacted in [`fmt::Debug`] (`CS-54`).
+#[derive(Clone)]
+pub struct PayloadRedactor {
+    explicit_rules: Vec<SecretLiteralRule>,
+    detect_builtin_patterns: bool,
+}
+
+impl Default for PayloadRedactor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for PayloadRedactor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PayloadRedactor")
+            .field("explicit_rule_count", &self.explicit_rules.len())
+            .field("detect_builtin_patterns", &self.detect_builtin_patterns)
+            .finish()
+    }
+}
+
+impl PayloadRedactor {
+    /// Create a redactor with built-in secret pattern detection enabled and no explicit literals.
+    pub fn new() -> Self {
+        Self {
+            explicit_rules: Vec::new(),
+            detect_builtin_patterns: true,
+        }
+    }
+
+    /// Create a redactor seeded with caller-registered literal secrets (`>= 8` bytes each).
+    ///
+    /// Secrets shorter than [`MIN_REDACTED_SECRET_BYTES`] are skipped (`CS-55`) so short
+    /// ordinary strings do not corrupt transcripts. Exceeding [`MAX_REDACTION_RULES`] or
+    /// [`MAX_REDACTION_PATTERN_BYTES`] fails closed.
+    pub fn with_secrets<I, S>(secrets: I) -> Result<Self, CollabError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<[u8]>,
+    {
+        let mut redactor = Self::new();
+        for secret in secrets {
+            redactor.register_secret(secret.as_ref())?;
+        }
+        Ok(redactor)
+    }
+
+    /// Register an additional literal secret to scrub before egress.
+    pub fn register_secret(&mut self, secret: &[u8]) -> Result<(), CollabError> {
+        if secret.len() < MIN_REDACTED_SECRET_BYTES {
+            return Ok(());
+        }
+        if secret.len() > MAX_REDACTION_PATTERN_BYTES {
+            return Err(CollabError::RedactionFailed(format!(
+                "secret pattern length {} exceeds maximum of {MAX_REDACTION_PATTERN_BYTES} bytes",
+                secret.len()
+            )));
+        }
+        if self
+            .explicit_rules
+            .iter()
+            .any(|existing| existing.pattern.as_slice() == secret)
+        {
+            return Ok(());
+        }
+        if self.explicit_rules.len() >= MAX_REDACTION_RULES {
+            return Err(CollabError::CapacityExceeded(format!(
+                "redactor reached maximum of {MAX_REDACTION_RULES} registered secret rules"
+            )));
+        }
+        self.explicit_rules.push(SecretLiteralRule {
+            pattern: Zeroizing::new(secret.to_vec()),
+            replacement: REDACTED_MARKER.as_bytes().to_vec(),
+        });
+        Ok(())
+    }
+
+    /// Number of explicitly registered literal secret rules.
+    pub fn explicit_rule_count(&self) -> usize {
+        self.explicit_rules.len()
+    }
+
+    /// Build a Verus-verified streaming redactor for the registered literal rules.
+    pub fn streaming_redactor(&self) -> Result<VerifiedMultiLiteralRedactor, CollabError> {
+        let rules = self.compiled_explicit_rules();
+        VerifiedMultiLiteralRedactor::new(rules, MAX_REDACTION_PATTERN_BYTES)
+            .map_err(map_kernel_error)
+    }
+
+    /// Scrub arbitrary bytes through [`oms_redaction_kernel::redact_multi_whole_exec`].
+    ///
+    /// Runs explicit rules first, then built-in credential detection in bounded passes so
+    /// explicit rule counts never starve built-in detectors and payloads with >256 secrets or
+    /// oversized PEM blocks (>4096 bytes) are completely scrubbed rather than silently skipped.
+    /// Fails closed with [`CollabError::RedactionFailed`] if secrets remain after all passes.
+    pub fn redact_bytes(&self, input: &[u8]) -> Result<RedactionOutput<Vec<u8>>, CollabError> {
+        if input.is_empty() {
+            return Ok(RedactionOutput {
+                value: Vec::new(),
+                redacted: false,
+            });
+        }
+
+        let explicit = self.compiled_explicit_rules();
+        let mut current = if explicit.is_empty() {
+            input.to_vec()
+        } else {
+            redact_multi_whole_exec(&explicit, input).map_err(map_kernel_error)?
+        };
+        let mut any_redacted = current.as_slice() != input;
+
+        if self.detect_builtin_patterns {
+            let mut completed = false;
+            for _ in 0..MAX_BUILTIN_REDACTION_PASSES {
+                let scan = extract_builtin_secret_rules(&current, MAX_REDACTION_RULES)?;
+                if scan.rules.is_empty() {
+                    completed = true;
+                    break;
+                }
+                let next =
+                    redact_multi_whole_exec(&scan.rules, &current).map_err(map_kernel_error)?;
+                if next == current {
+                    return Err(CollabError::RedactionFailed(
+                        "redaction pass made no progress while secrets were detected".to_owned(),
+                    ));
+                }
+                any_redacted = true;
+                current = next;
+                if !scan.more_detected {
+                    completed = true;
+                    break;
+                }
+            }
+
+            if !completed {
+                // Verify whether any detectable secret still remains before deciding.
+                let residual = extract_builtin_secret_rules(&current, 1)?;
+                if !residual.rules.is_empty() || residual.more_detected {
+                    return Err(CollabError::RedactionFailed(format!(
+                        "payload exceeded maximum of {MAX_BUILTIN_REDACTION_PASSES} built-in redaction passes with unscrubbed secrets remaining"
+                    )));
+                }
+            }
+        }
+
+        Ok(RedactionOutput {
+            value: current,
+            redacted: any_redacted,
+        })
+    }
+
+    /// Scrub UTF-8 text through [`oms_redaction_kernel::redact_multi_whole_exec`].
+    pub fn redact_str(&self, input: &str) -> Result<RedactionOutput<String>, CollabError> {
+        let result = self.redact_bytes(input.as_bytes())?;
+        let text = String::from_utf8(result.value).map_err(|_| {
+            CollabError::RedactionFailed(
+                "redaction kernel produced non-UTF-8 output for UTF-8 input".to_owned(),
+            )
+        })?;
+        Ok(RedactionOutput {
+            value: text,
+            redacted: result.redacted,
+        })
+    }
+
+    /// Scrub all string values and object keys inside a [`serde_json::Value`] up to
+    /// [`MAX_JSON_REDACT_DEPTH`].
+    pub fn redact_json_value(&self, value: &Value) -> Result<RedactionOutput<Value>, CollabError> {
+        self.redact_json_recursive(value, 0)
+    }
+
+    fn redact_json_recursive(
+        &self,
+        value: &Value,
+        depth: usize,
+    ) -> Result<RedactionOutput<Value>, CollabError> {
+        if depth > MAX_JSON_REDACT_DEPTH {
+            return Err(CollabError::RedactionFailed(format!(
+                "JSON nesting depth exceeded maximum of {MAX_JSON_REDACT_DEPTH}"
+            )));
+        }
+        let next_depth = depth.checked_add(1).ok_or_else(|| {
+            CollabError::RedactionFailed("JSON nesting depth counter overflowed".to_owned())
+        })?;
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => Ok(RedactionOutput {
+                value: value.clone(),
+                redacted: false,
+            }),
+            Value::String(text) => {
+                let out = self.redact_str(text)?;
+                Ok(RedactionOutput {
+                    value: Value::String(out.value),
+                    redacted: out.redacted,
+                })
+            }
+            Value::Array(items) => {
+                let mut out_items = Vec::with_capacity(items.len());
+                let mut any_redacted = false;
+                for item in items {
+                    let scrubbed = self.redact_json_recursive(item, next_depth)?;
+                    any_redacted |= scrubbed.redacted;
+                    out_items.push(scrubbed.value);
+                }
+                Ok(RedactionOutput {
+                    value: Value::Array(out_items),
+                    redacted: any_redacted,
+                })
+            }
+            Value::Object(map) => {
+                let mut out_map = serde_json::Map::with_capacity(map.len());
+                let mut any_redacted = false;
+                for (key, val) in map {
+                    let scrubbed_key = self.redact_str(key)?;
+                    let scrubbed_val = self.redact_json_recursive(val, next_depth)?;
+                    any_redacted |= scrubbed_key.redacted || scrubbed_val.redacted;
+                    out_map.insert(scrubbed_key.value, scrubbed_val.value);
+                }
+                Ok(RedactionOutput {
+                    value: Value::Object(out_map),
+                    redacted: any_redacted,
+                })
+            }
+        }
+    }
+
+    fn compiled_explicit_rules(&self) -> Vec<LiteralRule> {
+        self.explicit_rules
+            .iter()
+            .map(|rule| LiteralRule::new(rule.pattern.to_vec(), rule.replacement.clone()))
+            .collect()
+    }
+}
+
+fn map_kernel_error(err: RedactionKernelError) -> CollabError {
+    match err {
+        RedactionKernelError::EmptyPattern => {
+            CollabError::RedactionFailed("empty literal redaction pattern rejected".to_owned())
+        }
+        RedactionKernelError::PatternTooLong => {
+            CollabError::RedactionFailed("literal redaction pattern exceeded length cap".to_owned())
+        }
+        RedactionKernelError::InvalidMaxPatternLen => {
+            CollabError::RedactionFailed("invalid redaction max pattern length".to_owned())
+        }
+    }
+}
+
+struct BuiltinRuleScan {
+    rules: Vec<LiteralRule>,
+    more_detected: bool,
+}
+
+struct RuleCollector {
+    rules: Vec<LiteralRule>,
+    max_rules: usize,
+    more_detected: bool,
+    fatal_error: Option<CollabError>,
+}
+
+impl RuleCollector {
+    fn new(max_rules: usize) -> Self {
+        Self {
+            rules: Vec::new(),
+            max_rules,
+            more_detected: false,
+            fatal_error: None,
+        }
+    }
+
+    /// Record a detected secret span, chunking spans `> MAX_REDACTION_PATTERN_BYTES` safely
+    /// up to [`MAX_CHUNKED_SECRET_SPAN_BYTES`] and failing closed beyond that ceiling.
+    fn push_span(&mut self, span: &[u8]) {
+        if self.fatal_error.is_some() || span.len() < MIN_REDACTED_SECRET_BYTES {
+            return;
+        }
+        if span.len() > MAX_CHUNKED_SECRET_SPAN_BYTES {
+            self.fatal_error = Some(CollabError::RedactionFailed(format!(
+                "detected secret span of {} bytes exceeds chunked redaction ceiling of {MAX_CHUNKED_SECRET_SPAN_BYTES} bytes",
+                span.len()
+            )));
+            return;
+        }
+        if span.len() <= MAX_REDACTION_PATTERN_BYTES {
+            self.push_single_chunk(span);
+            return;
+        }
+
+        // Split oversized secret spans (e.g. 8192-bit PEM private keys) into valid UTF-8
+        // bounded chunks so every byte is scrubbed through oms-redaction-kernel.
+        let mut start: usize = 0;
+        while start < span.len() {
+            let remaining = span.len().saturating_sub(start);
+            let mut end = if remaining <= MAX_REDACTION_PATTERN_BYTES {
+                span.len()
+            } else {
+                let candidate = start.saturating_add(MAX_REDACTION_PATTERN_BYTES);
+                // Avoid leaving a trailing fragment shorter than MIN_REDACTED_SECRET_BYTES.
+                let tail_after = span.len().saturating_sub(candidate);
+                if tail_after < MIN_REDACTED_SECRET_BYTES {
+                    span.len().saturating_sub(MIN_REDACTED_SECRET_BYTES)
+                } else {
+                    candidate
+                }
+            };
+            // Back off to a UTF-8 character boundary when cutting inside valid UTF-8.
+            while end > start
+                && end < span.len()
+                && span
+                    .get(end)
+                    .is_some_and(|byte| (byte & 0b1100_0000) == 0b1000_0000)
+            {
+                end = end.saturating_sub(1);
+            }
+            if end.saturating_sub(start) < MIN_REDACTED_SECRET_BYTES {
+                self.fatal_error = Some(CollabError::RedactionFailed(
+                    "unable to split oversized secret span on valid UTF-8 boundary".to_owned(),
+                ));
+                return;
+            }
+            if let Some(chunk) = span.get(start..end) {
+                self.push_single_chunk(chunk);
+            }
+            start = end;
+        }
+    }
+
+    fn push_single_chunk(&mut self, chunk: &[u8]) {
+        if self
+            .rules
+            .iter()
+            .any(|existing| existing.pattern.as_slice() == chunk)
+        {
+            return;
+        }
+        if self.rules.len() >= self.max_rules {
+            self.more_detected = true;
+            return;
+        }
+        self.rules.push(LiteralRule::new(
+            chunk.to_vec(),
+            REDACTED_MARKER.as_bytes().to_vec(),
+        ));
+    }
+
+    fn finish(self) -> Result<BuiltinRuleScan, CollabError> {
+        if let Some(err) = self.fatal_error {
+            return Err(err);
+        }
+        Ok(BuiltinRuleScan {
+            rules: self.rules,
+            more_detected: self.more_detected,
+        })
+    }
+}
+
+/// Extract concrete secret spans present in `input` as [`LiteralRule`] entries so every
+/// replacement is performed by [`oms_redaction_kernel::redact_multi_whole_exec`].
+fn extract_builtin_secret_rules(
+    input: &[u8],
+    max_rules: usize,
+) -> Result<BuiltinRuleScan, CollabError> {
+    let mut collector = RuleCollector::new(max_rules);
+
+    // 1. PEM private key blocks (chunked safely when > 4096 bytes).
+    scan_pem_private_keys(input, &mut collector);
+
+    // 2. Authorization Bearer / Basic tokens (consuming all horizontal whitespace).
+    scan_auth_scheme_tokens(input, &mut collector);
+
+    // 3. Well-known API key prefixes (OpenAI, Anthropic, GitHub, GitLab, Slack, Google, AWS, etc.).
+    scan_prefixed_tokens(input, &mut collector);
+
+    // 4. Three-segment JWTs (`eyJ<header>.<payload>.<sig>`).
+    scan_jwt_tokens(input, &mut collector);
+
+    // 5. Embedded URL userinfo (`://user:pass@`) and URL `#fragment` keys.
+    scan_url_credentials_and_fragments(input, &mut collector);
+
+    collector.finish()
+}
+
+fn scan_pem_private_keys(input: &[u8], collector: &mut RuleCollector) {
+    const BEGIN_PREFIX: &[u8] = b"-----BEGIN ";
+    const PRIVATE_KEY_MARKER: &[u8] = b"PRIVATE KEY-----";
+    const END_PREFIX: &[u8] = b"-----END ";
+
+    let mut pos: usize = 0;
+    while pos < input.len() {
+        let Some(rel_begin) = find_subslice(input.get(pos..).unwrap_or(&[]), BEGIN_PREFIX) else {
+            break;
+        };
+        let Some(begin_idx) = pos.checked_add(rel_begin) else {
+            break;
+        };
+        let rest = input.get(begin_idx..).unwrap_or(&[]);
+        let header_end_limit = rest.len().min(96);
+        let header_slice = rest.get(..header_end_limit).unwrap_or(&[]);
+        if find_subslice(header_slice, PRIVATE_KEY_MARKER).is_some() {
+            if let Some(rel_end_prefix) = find_subslice(rest, END_PREFIX) {
+                let after_end = rest.get(rel_end_prefix..).unwrap_or(&[]);
+                if let Some(rel_end_marker) = find_subslice(after_end, PRIVATE_KEY_MARKER) {
+                    if let Some(total_len) = rel_end_prefix
+                        .checked_add(rel_end_marker)
+                        .and_then(|val| val.checked_add(PRIVATE_KEY_MARKER.len()))
+                    {
+                        if let Some(pem_slice) = rest.get(..total_len) {
+                            collector.push_span(pem_slice);
+                        }
+                        pos = begin_idx.saturating_add(total_len);
+                        continue;
+                    }
+                }
+            }
+        }
+        pos = begin_idx.saturating_add(BEGIN_PREFIX.len());
+    }
+}
+
+fn scan_auth_scheme_tokens(input: &[u8], collector: &mut RuleCollector) {
+    const SCHEMES: &[&[u8]] = &[b"bearer", b"basic"];
+    let mut pos: usize = 0;
+    while pos < input.len() {
+        let rest = input.get(pos..).unwrap_or(&[]);
+        let mut matched_scheme_len = None;
+        for scheme in SCHEMES {
+            if starts_with_ignore_ascii_case(rest, scheme)
+                && (pos == 0
+                    || !is_ident_byte(input.get(pos.saturating_sub(1)).copied().unwrap_or(b' ')))
+            {
+                matched_scheme_len = Some(scheme.len());
+                break;
+            }
+        }
+        if let Some(scheme_len) = matched_scheme_len {
+            let after_scheme = rest.get(scheme_len..).unwrap_or(&[]);
+            let ws_len = after_scheme
+                .iter()
+                .take_while(|byte| matches!(**byte, b' ' | b'\t'))
+                .count();
+            if ws_len > 0 {
+                let after_ws = after_scheme.get(ws_len..).unwrap_or(&[]);
+                let tok_len = after_ws
+                    .iter()
+                    .take_while(|byte| is_header_token_byte(**byte))
+                    .count();
+                if tok_len >= MIN_REDACTED_SECRET_BYTES {
+                    if let Some(span) = after_ws.get(..tok_len) {
+                        collector.push_span(span);
+                    }
+                    pos = pos
+                        .saturating_add(scheme_len)
+                        .saturating_add(ws_len)
+                        .saturating_add(tok_len);
+                    continue;
+                }
+            }
+        }
+        pos = pos.saturating_add(1);
+    }
+}
+
+fn scan_prefixed_tokens(input: &[u8], collector: &mut RuleCollector) {
+    const PREFIXES: &[(&[u8], usize)] = &[
+        (b"sk-proj-", 20),
+        (b"sk-ant-", 20),
+        (b"sk-live-", 16),
+        (b"sk-test-", 16),
+        (b"sk-", 20),
+        (b"github_pat_", 24),
+        (b"ghp_", 16),
+        (b"gho_", 16),
+        (b"ghu_", 16),
+        (b"ghs_", 16),
+        (b"ghr_", 16),
+        (b"glpat-", 16),
+        (b"xoxb-", 16),
+        (b"xoxp-", 16),
+        (b"xoxa-", 16),
+        (b"xoxr-", 16),
+        (b"AIza", 24),
+        (b"AKIA", 20),
+        (b"ASIA", 20),
+        (b"npm_", 16),
+        (b"pypi-", 16),
+    ];
+
+    let mut pos: usize = 0;
+    while pos < input.len() {
+        let rest = input.get(pos..).unwrap_or(&[]);
+        let prev_is_ident =
+            pos > 0 && is_ident_byte(input.get(pos.saturating_sub(1)).copied().unwrap_or(b' '));
+        let mut advanced = false;
+        if !prev_is_ident {
+            for (prefix, min_total_len) in PREFIXES {
+                if rest.starts_with(prefix) {
+                    let tok_len = rest.iter().take_while(|byte| is_token_byte(**byte)).count();
+                    if tok_len >= *min_total_len {
+                        if let Some(span) = rest.get(..tok_len) {
+                            collector.push_span(span);
+                        }
+                        pos = pos.saturating_add(tok_len);
+                        advanced = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !advanced {
+            pos = pos.saturating_add(1);
+        }
+    }
+}
+
+fn scan_jwt_tokens(input: &[u8], collector: &mut RuleCollector) {
+    let mut pos: usize = 0;
+    while pos < input.len() {
+        let rest = input.get(pos..).unwrap_or(&[]);
+        let prev_is_b64 = pos > 0
+            && is_jwt_segment_byte(input.get(pos.saturating_sub(1)).copied().unwrap_or(b' '));
+        if !prev_is_b64 && rest.starts_with(b"eyJ") {
+            if let Some(jwt_len) = match_jwt_prefix(rest) {
+                if let Some(span) = rest.get(..jwt_len) {
+                    collector.push_span(span);
+                }
+                pos = pos.saturating_add(jwt_len);
+                continue;
+            }
+        }
+        pos = pos.saturating_add(1);
+    }
+}
+
+/// Match a three-segment base64url JWT (`eyJ<hdr>.<payload>.<sig>`) at the start of `bytes`.
+pub(crate) fn match_jwt_prefix(bytes: &[u8]) -> Option<usize> {
+    if !bytes.starts_with(b"eyJ") {
+        return None;
+    }
+    let seg1_len = bytes
+        .iter()
+        .take_while(|byte| is_jwt_segment_byte(**byte))
+        .count();
+    if seg1_len < 8 || bytes.get(seg1_len) != Some(&b'.') {
+        return None;
+    }
+    let seg2_start = seg1_len.checked_add(1)?;
+    let seg2_slice = bytes.get(seg2_start..)?;
+    let seg2_len = seg2_slice
+        .iter()
+        .take_while(|byte| is_jwt_segment_byte(**byte))
+        .count();
+    if seg2_len < 4 || seg2_slice.get(seg2_len) != Some(&b'.') {
+        return None;
+    }
+    let seg3_start = seg2_start.checked_add(seg2_len)?.checked_add(1)?;
+    let seg3_slice = bytes.get(seg3_start..)?;
+    let seg3_len = seg3_slice
+        .iter()
+        .take_while(|byte| is_jwt_segment_byte(**byte))
+        .count();
+    if seg3_len < 8 {
+        return None;
+    }
+    let total = seg3_start.checked_add(seg3_len)?;
+    // Ensure a fourth `.segment` doesn't accidentally truncate a dotted identifier.
+    if bytes.get(total) == Some(&b'.') {
+        return None;
+    }
+    Some(total)
+}
+
+fn scan_url_credentials_and_fragments(input: &[u8], collector: &mut RuleCollector) {
+    const SCHEMES: &[&[u8]] = &[b"https://", b"http://", b"wss://", b"ws://"];
+    let mut pos: usize = 0;
+    while pos < input.len() {
+        let rest = input.get(pos..).unwrap_or(&[]);
+        let scheme_len = SCHEMES
+            .iter()
+            .find(|scheme| starts_with_ignore_ascii_case(rest, scheme))
+            .map(|scheme| scheme.len());
+        let Some(scheme_len) = scheme_len else {
+            pos = pos.saturating_add(1);
+            continue;
+        };
+
+        let after_scheme = rest.get(scheme_len..).unwrap_or(&[]);
+        let url_len = after_scheme
+            .iter()
+            .take_while(|byte| {
+                !byte.is_ascii_whitespace()
+                    && !matches!(**byte, b'"' | b'\'' | b'<' | b'>' | b')' | b']')
+            })
+            .count();
+        let url_tail = after_scheme.get(..url_len).unwrap_or(&[]);
+
+        // Check embedded userinfo before the first `/`, `?`, or `#`.
+        let authority_len = url_tail
+            .iter()
+            .take_while(|byte| !matches!(**byte, b'/' | b'?' | b'#'))
+            .count();
+        let authority = url_tail.get(..authority_len).unwrap_or(&[]);
+        if let Some(at_idx) = authority.iter().position(|byte| *byte == b'@') {
+            if let Some(userinfo) = authority.get(..at_idx) {
+                if userinfo.contains(&b':') {
+                    collector.push_span(userinfo);
+                }
+            }
+        }
+
+        // Check `#fragment` secrets (base64url key material >= 20 chars).
+        if let Some(hash_idx) = url_tail.iter().position(|byte| *byte == b'#') {
+            let frag = url_tail.get(hash_idx.saturating_add(1)..).unwrap_or(&[]);
+            if frag.len() >= 20 && frag.iter().all(|byte| is_base64url_or_sep(*byte)) {
+                collector.push_span(frag);
+            }
+        }
+
+        pos = pos.saturating_add(scheme_len).saturating_add(url_len);
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+const fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+const fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+}
+
+const fn is_header_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
+}
+
+const fn is_jwt_segment_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
+const fn is_base64url_or_sep(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/')
+}
