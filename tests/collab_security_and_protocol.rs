@@ -16,15 +16,17 @@ use std::{
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use oms_collab::{
-    COLLAB_ENTRY_OMITTED_TYPE, COLLAB_PROTO, CollabEntry, CollabEnvelopeAad, CollabEnvelopeCipher,
-    CollabError, CollabFrame, CollabGuest, CollabGuestConfig, CollabHost, CollabHostConfig,
-    CollabRelayClient, CollabRelayConfig, CollabRole, CollabRoomId, CollabRoomKey,
-    CollabWriteToken, GuestCollabFrame, GuestEvent, GuestSyncPhase, HostGuestAction,
-    MAX_SEALED_ENVELOPE_BYTES, PayloadRedactor, QrInk, QrLevel, RelayEnvelopeDelivery,
-    SealedCollabEnvelope, SsrfGuard, SsrfPolicy, SsrfViolationKind, StaticDnsResolver,
-    TranscriptCursor, TranscriptPageLimits, TranscriptPager, encode_qr, format_collab_link,
-    format_collab_web_link, parse_collab_link, render_qr_unicode, render_qr_unicode_with_options,
-    shrink_replicated_entry,
+    AuthenticatedSealParams, COLLAB_ENTRY_OMITTED_TYPE, COLLAB_PROTO, CollabDhSecret, CollabEntry,
+    CollabEnvelopeAad, CollabEnvelopeChannel, CollabEnvelopeCipher, CollabError, CollabFrame,
+    CollabGuest, CollabGuestConfig, CollabHandshakeHeader, CollabHost, CollabHostConfig,
+    CollabLink, CollabRelayClient, CollabRelayConfig, CollabRole, CollabRoomId, CollabRoomKey,
+    CollabSigningKey, CollabVerifyingKey, CollabWriteToken, GuestCollabFrame, GuestEvent,
+    GuestSyncPhase, HOST_PEER_ID, HostCollabFrame, HostGuestAction, MAX_SEALED_ENVELOPE_BYTES,
+    PayloadRedactor, QrInk, QrLevel, RelayEnvelopeDelivery, SealedCollabEnvelope,
+    SessionKeyContext, SsrfGuard, SsrfPolicy, SsrfViolationKind, StaticDnsResolver,
+    TranscriptCursor, TranscriptPageLimits, TranscriptPager, derive_session_keys, encode_qr,
+    format_collab_link, format_collab_web_link, parse_collab_link, render_qr_unicode,
+    render_qr_unicode_with_options, shrink_replicated_entry,
 };
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
@@ -169,14 +171,121 @@ fn sample_entry(id: &str, content: &str) -> CollabEntry {
     }
 }
 
-fn seal_raw_guest_frame(
-    cipher: &mut CollabEnvelopeCipher,
-    room_id: &CollabRoomId,
+struct RawAuthenticatedGuest {
+    room_id: CollabRoomId,
     peer_id: u32,
-    frame: GuestCollabFrame,
-) -> SealedCollabEnvelope {
-    let plaintext = serde_json::to_vec(&CollabFrame::Guest(frame)).unwrap();
-    cipher.seal_next(room_id, peer_id, &plaintext).unwrap()
+    host_vk: CollabVerifyingKey,
+    signing_key: CollabSigningKey,
+    handshake: CollabHandshakeHeader,
+    g2h_cipher: CollabEnvelopeCipher,
+    h2g_cipher: CollabEnvelopeCipher,
+    broadcast_cipher: Option<CollabEnvelopeCipher>,
+}
+
+impl RawAuthenticatedGuest {
+    fn new(link: &CollabLink, peer_id: u32) -> Self {
+        let auth = link.auth.expect("host invite link must carry v2 auth");
+        let signing_key = CollabSigningKey::generate().unwrap();
+        let guest_vk = signing_key.verifying_key();
+        let dh_secret = CollabDhSecret::generate().unwrap();
+        let guest_dh_pub = dh_secret.public_key();
+        let shared = dh_secret.diffie_hellman(&auth.host_dh_public).unwrap();
+        let keys = derive_session_keys(
+            &shared,
+            &SessionKeyContext {
+                room_id: &link.room_id,
+                invite_id: auth.invite_id,
+                invite_secret: &link.room_key,
+                peer_id,
+                guest_dh_public: &guest_dh_pub,
+                host_dh_public: &auth.host_dh_public,
+                guest_verifying_key: &guest_vk,
+                host_verifying_key: &auth.host_public_key,
+            },
+        )
+        .unwrap();
+        Self {
+            room_id: link.room_id.clone(),
+            peer_id,
+            host_vk: auth.host_public_key,
+            signing_key,
+            handshake: CollabHandshakeHeader {
+                invite_id: auth.invite_id,
+                guest_dh_public: guest_dh_pub,
+                guest_verifying_key: guest_vk,
+            },
+            g2h_cipher: CollabEnvelopeCipher::new(keys.guest_to_host),
+            h2g_cipher: CollabEnvelopeCipher::new(keys.host_to_guest),
+            broadcast_cipher: None,
+        }
+    }
+
+    fn seal_hello(
+        &mut self,
+        name: &str,
+        write_token: Option<&CollabWriteToken>,
+    ) -> SealedCollabEnvelope {
+        let frame = GuestCollabFrame::Hello {
+            proto: COLLAB_PROTO,
+            name: name.to_owned(),
+            write_token: write_token
+                .map(|tok| oms_collab::collab::WireWriteToken::new(tok.to_base64url().to_string())),
+        };
+        let plaintext = serde_json::to_vec(&CollabFrame::Guest(frame)).unwrap();
+        let params = AuthenticatedSealParams {
+            channel: CollabEnvelopeChannel::GuestHello,
+            room_id: &self.room_id,
+            key_epoch: 0,
+            sender_peer_id: self.peer_id,
+            target_peer_id: HOST_PEER_ID,
+            handshake: Some(self.handshake),
+        };
+        self.g2h_cipher
+            .seal_signed_next(&params, &self.signing_key, &plaintext)
+            .unwrap()
+    }
+
+    fn seal_unicast(&mut self, frame: GuestCollabFrame) -> SealedCollabEnvelope {
+        let plaintext = serde_json::to_vec(&CollabFrame::Guest(frame)).unwrap();
+        let params = AuthenticatedSealParams {
+            channel: CollabEnvelopeChannel::GuestUnicast,
+            room_id: &self.room_id,
+            key_epoch: 0,
+            sender_peer_id: self.peer_id,
+            target_peer_id: HOST_PEER_ID,
+            handshake: None,
+        };
+        self.g2h_cipher
+            .seal_signed_next(&params, &self.signing_key, &plaintext)
+            .unwrap()
+    }
+
+    fn absorb_welcome(&mut self, deliveries: &[RelayEnvelopeDelivery]) {
+        for delivery in deliveries {
+            if delivery.envelope.channel == CollabEnvelopeChannel::HostUnicast
+                && delivery.envelope.target_peer_id == self.peer_id
+            {
+                let plain = self
+                    .h2g_cipher
+                    .open_verified_ordered(&delivery.envelope, &self.room_id, &self.host_vk)
+                    .unwrap();
+                if let CollabFrame::Host(HostCollabFrame::Welcome { broadcast_key, .. }) =
+                    serde_json::from_slice::<CollabFrame>(&plain).unwrap()
+                {
+                    self.broadcast_cipher =
+                        Some(CollabEnvelopeCipher::new(broadcast_key.to_room_key()));
+                }
+            }
+        }
+    }
+
+    fn open_broadcast(&mut self, envelope: &SealedCollabEnvelope) -> Vec<u8> {
+        self.broadcast_cipher
+            .as_mut()
+            .expect("broadcast key installed from Welcome")
+            .open_verified_ordered(envelope, &self.room_id, &self.host_vk)
+            .unwrap()
+    }
 }
 
 #[test]
@@ -336,29 +445,17 @@ async fn remote_control_guest_cannot_forge_or_resolve_host_approval_r16() {
     .unwrap();
 
     let control_link = host.invite_link(CollabRole::Control).unwrap();
-    let mut rogue_cipher = CollabEnvelopeCipher::new(control_link.room_key.clone());
-    let room_id = control_link.room_id.clone();
+    let mut rogue_peer = RawAuthenticatedGuest::new(&control_link, 5);
 
     // Control guest joins legitimately.
-    let hello = seal_raw_guest_frame(
-        &mut rogue_cipher,
-        &room_id,
-        5,
-        GuestCollabFrame::Hello {
-            proto: COLLAB_PROTO,
-            name: "remote-peer".to_owned(),
-            write_token: control_link
-                .write_token
-                .as_ref()
-                .map(|tok| oms_collab::collab::WireWriteToken::new(tok.to_base64url().to_string())),
-        },
-    );
+    let hello = rogue_peer.seal_hello("remote-peer", control_link.write_token.as_ref());
     let joined = host.handle_sealed_guest_envelope(&hello, &[]).unwrap();
     assert!(matches!(
         joined,
         HostGuestAction::GuestJoined { ref participant } if participant.role == CollabRole::Control
     ));
-    let _welcome_frames = host.drain_outbound();
+    let welcome_frames = host.drain_outbound();
+    rogue_peer.absorb_welcome(&welcome_frames);
 
     // 1. Local host approval traverses TrustedApprovalChannel only; guests receive only a
     //    non-actionable status notice with no approval_id.
@@ -375,9 +472,7 @@ async fn remote_control_guest_cannot_forge_or_resolve_host_approval_r16() {
 
     let outbound_after_approval = host.drain_outbound();
     assert_eq!(outbound_after_approval.len(), 1);
-    let notice_plain = rogue_cipher
-        .open(&outbound_after_approval[0].envelope, &room_id)
-        .unwrap();
+    let notice_plain = rogue_peer.open_broadcast(&outbound_after_approval[0].envelope);
     let notice_text = String::from_utf8(notice_plain).unwrap();
     assert!(!notice_text.contains("approval:exec-99"));
     assert!(notice_text.contains("local security approval"));
@@ -387,48 +482,33 @@ async fn remote_control_guest_cannot_forge_or_resolve_host_approval_r16() {
         .mark_local_approval_active("local-req-77")
         .unwrap();
 
-    let forge_decision = seal_raw_guest_frame(
-        &mut rogue_cipher,
-        &room_id,
-        5,
-        GuestCollabFrame::AttemptApprovalDecision {
-            approval_id: "local-req-77".to_owned(),
-            decision: "approved_once".to_owned(),
-        },
-    );
+    let forge_decision = rogue_peer.seal_unicast(GuestCollabFrame::AttemptApprovalDecision {
+        approval_id: "local-req-77".to_owned(),
+        decision: "approved_once".to_owned(),
+    });
     assert!(matches!(
         host.handle_sealed_guest_envelope(&forge_decision, &[]),
         Err(CollabError::ApprovalIsolationViolation(_))
     ));
 
     // 3. Remote guest attempts to smuggle approval resolution via UiResponse targeting active approval ID.
-    let spoof_active = seal_raw_guest_frame(
-        &mut rogue_cipher,
-        &room_id,
-        5,
-        GuestCollabFrame::UiResponse {
-            response: HostUiResponse::OptionSelected {
-                request_id: "local-req-77".to_owned(),
-                index: 0,
-            },
+    let spoof_active = rogue_peer.seal_unicast(GuestCollabFrame::UiResponse {
+        response: HostUiResponse::OptionSelected {
+            request_id: "local-req-77".to_owned(),
+            index: 0,
         },
-    );
+    });
     assert!(matches!(
         host.handle_sealed_guest_envelope(&spoof_active, &[]),
         Err(CollabError::ApprovalIsolationViolation(_))
     ));
 
     // 4. Remote guest attempts to smuggle approval resolution via reserved prefix.
-    let spoof_prefix = seal_raw_guest_frame(
-        &mut rogue_cipher,
-        &room_id,
-        5,
-        GuestCollabFrame::UiResponse {
-            response: HostUiResponse::Acknowledged {
-                request_id: "approval:tool-grant-1".to_owned(),
-            },
+    let spoof_prefix = rogue_peer.seal_unicast(GuestCollabFrame::UiResponse {
+        response: HostUiResponse::Acknowledged {
+            request_id: "approval:tool-grant-1".to_owned(),
         },
-    );
+    });
     assert!(matches!(
         host.handle_sealed_guest_envelope(&spoof_prefix, &[]),
         Err(CollabError::ApprovalIsolationViolation(_))
@@ -441,15 +521,10 @@ async fn remote_control_guest_cannot_forge_or_resolve_host_approval_r16() {
         "/yolo",
         "/allow-tool shell",
     ] {
-        let evil_cmd = seal_raw_guest_frame(
-            &mut rogue_cipher,
-            &room_id,
-            5,
-            GuestCollabFrame::SlashCommand {
-                req_id: 1,
-                command: cmd.to_owned(),
-            },
-        );
+        let evil_cmd = rogue_peer.seal_unicast(GuestCollabFrame::SlashCommand {
+            req_id: 1,
+            command: cmd.to_owned(),
+        });
         assert!(matches!(
             host.handle_sealed_guest_envelope(&evil_cmd, &[]),
             Err(CollabError::ApprovalIsolationViolation(_))
@@ -482,17 +557,12 @@ async fn remote_control_guest_cannot_forge_or_resolve_host_approval_r16() {
         options: vec!["fast".to_owned(), "thorough".to_owned()],
     })
     .unwrap();
-    let valid_ui = seal_raw_guest_frame(
-        &mut rogue_cipher,
-        &room_id,
-        5,
-        GuestCollabFrame::UiResponse {
-            response: HostUiResponse::OptionSelected {
-                request_id: "ui-theme-1".to_owned(),
-                index: 1,
-            },
+    let valid_ui = rogue_peer.seal_unicast(GuestCollabFrame::UiResponse {
+        response: HostUiResponse::OptionSelected {
+            request_id: "ui-theme-1".to_owned(),
+            index: 1,
         },
-    );
+    });
     let action = host.handle_sealed_guest_envelope(&valid_ui, &[]).unwrap();
     assert_eq!(
         action,
@@ -567,23 +637,16 @@ fn view_only_guest_is_denied_mutating_actions_on_both_guest_and_host() {
         Err(CollabError::PermissionDenied(_))
     ));
 
-    // Even a modified raw peer bypassing guest-side checks is denied fail-closed by the host.
-    let mut raw_cipher = CollabEnvelopeCipher::new(view_link.room_key);
-    let _ = raw_cipher
-        .seal_next(&view_link.room_id, 2, b"skip-1")
-        .unwrap();
-    let _ = raw_cipher
-        .seal_next(&view_link.room_id, 2, b"skip-2")
-        .unwrap();
-    let forged_prompt = seal_raw_guest_frame(
-        &mut raw_cipher,
-        &view_link.room_id,
-        2,
-        GuestCollabFrame::Prompt {
-            text: "sneaky prompt".to_owned(),
-            follow_up: false,
-        },
-    );
+    // Even a modified raw ViewOnly peer bypassing guest-side checks is denied fail-closed by host.
+    let raw_view_link = host.invite_link(CollabRole::ViewOnly).unwrap();
+    let mut raw_peer = RawAuthenticatedGuest::new(&raw_view_link, 12);
+    let raw_hello = raw_peer.seal_hello("rogue-viewer", None);
+    host.handle_sealed_guest_envelope(&raw_hello, &[]).unwrap();
+    let _ = host.drain_outbound();
+    let forged_prompt = raw_peer.seal_unicast(GuestCollabFrame::Prompt {
+        text: "sneaky prompt".to_owned(),
+        follow_up: false,
+    });
     assert!(matches!(
         host.handle_sealed_guest_envelope(&forged_prompt, &[]),
         Err(CollabError::PermissionDenied(_))
@@ -660,8 +723,35 @@ fn host_and_guest_sync_chunked_snapshots_preserve_held_live_frames_and_redact_se
     assert_eq!(guest.entries().len(), 0);
 
     // Now deliver final snapshot chunk: snapshot finalizes AND held live entry replays in order.
-    // Note: live entry had higher seq than final_chunk if sent after, so test sequential order
-    // cleanly by sending a second live event after final chunk as well!
+    let ready_events_g1 = guest
+        .handle_sealed_host_envelope(&final_chunk.envelope)
+        .unwrap();
+    assert!(matches!(
+        ready_events_g1.first(),
+        Some(GuestEvent::SnapshotReady {
+            entry_count: 3,
+            role: CollabRole::Control
+        })
+    ));
+    assert!(matches!(
+        ready_events_g1.get(1),
+        Some(GuestEvent::EntryAppended(entry))
+            if entry.id == "e4" && !entry.content.contains(secret) && entry.content.contains("[REDACTED]")
+    ));
+    assert_eq!(guest.phase(), GuestSyncPhase::Live);
+    assert_eq!(guest.entries().len(), 4);
+
+    // Replaying final_chunk or live_entry_delivery triggers ReplayDetected on both streams.
+    assert!(matches!(
+        guest.handle_sealed_host_envelope(&final_chunk.envelope),
+        Err(CollabError::ReplayDetected { .. })
+    ));
+    assert!(matches!(
+        guest.handle_sealed_host_envelope(&live_entry_delivery[0].envelope),
+        Err(CollabError::ReplayDetected { .. })
+    ));
+
+    // Join a second guest to verify live EngineEvent redaction and atomic private replica persistence.
     let mut guest2 = CollabGuest::connect(
         host.invite_link(CollabRole::Control).unwrap(),
         CollabGuestConfig::new(4, "carol").unwrap(),
@@ -720,12 +810,6 @@ fn host_and_guest_sync_chunked_snapshots_preserve_held_live_frames_and_redact_se
     let saved = std::fs::read_to_string(&replica_path).unwrap();
     assert!(!saved.contains(secret));
     assert!(saved.contains("[REDACTED]"));
-
-    // Verify final_chunk delivered out of sequence on guest 1 triggers ReplayDetected.
-    assert!(matches!(
-        guest.handle_sealed_host_envelope(&final_chunk.envelope),
-        Err(CollabError::ReplayDetected { .. })
-    ));
 }
 
 #[test]
@@ -745,38 +829,23 @@ fn host_enforces_participant_cap_queue_cap_and_one_mib_replication_shrink() {
     let link = host.invite_link(CollabRole::ViewOnly).unwrap();
 
     // First guest succeeds (fills max_participants = 2).
-    let mut g1_cipher = CollabEnvelopeCipher::new(link.room_key.clone());
-    let hello1 = seal_raw_guest_frame(
-        &mut g1_cipher,
-        &link.room_id,
-        10,
-        GuestCollabFrame::Hello {
-            proto: COLLAB_PROTO,
-            name: "first".to_owned(),
-            write_token: None,
-        },
-    );
+    let mut g1 = RawAuthenticatedGuest::new(&link, 10);
+    let hello1 = g1.seal_hello("first", None);
     host.handle_sealed_guest_envelope(&hello1, &[]).unwrap();
 
     // Second guest fails closed with CapacityExceeded.
-    let mut g2_cipher = CollabEnvelopeCipher::new(link.room_key);
-    let hello2 = seal_raw_guest_frame(
-        &mut g2_cipher,
-        &link.room_id,
-        11,
-        GuestCollabFrame::Hello {
-            proto: COLLAB_PROTO,
-            name: "second".to_owned(),
-            write_token: None,
-        },
-    );
+    let mut g2 = RawAuthenticatedGuest::new(&link, 11);
+    let hello2 = g2.seal_hello("second", None);
     assert!(matches!(
         host.handle_sealed_guest_envelope(&hello2, &[]),
         Err(CollabError::CapacityExceeded(_))
     ));
 
-    // Outbound queue cap (3): Welcome + final chunk used 2 slots; 1 more succeeds, 4th fails closed.
-    host.broadcast_entry(&sample_entry("ok", "fits")).unwrap();
+    // Broadcast queue has its own cap of 3 (unstarved by peer 10's Welcome/SnapshotChunk);
+    // 3 broadcasts succeed and the 4th fails closed with CapacityExceeded.
+    host.broadcast_entry(&sample_entry("ok-1", "fits")).unwrap();
+    host.broadcast_entry(&sample_entry("ok-2", "fits")).unwrap();
+    host.broadcast_entry(&sample_entry("ok-3", "fits")).unwrap();
     assert!(matches!(
         host.broadcast_entry(&sample_entry("overflow", "queued")),
         Err(CollabError::CapacityExceeded(_))
@@ -945,13 +1014,7 @@ async fn relay_client_enforces_pinned_http_deny_all_redirects_and_blocks_ssrf_an
     .unwrap();
 
     client
-        .send_envelope(
-            &room_id,
-            &RelayEnvelopeDelivery {
-                target_peer_id: 0,
-                envelope: sealed.clone(),
-            },
-        )
+        .send_envelope(&room_id, &RelayEnvelopeDelivery::broadcast(sealed.clone()))
         .await
         .unwrap();
     let batch = client.poll_envelopes(&room_id, 0, 16).await.unwrap();
@@ -1205,27 +1268,52 @@ fn host_remove_guest_and_graceful_stop_close_room_and_notify_peers() {
     )
     .unwrap();
 
-    let link = host.invite_link(CollabRole::ViewOnly).unwrap();
-    let mut guest =
-        CollabGuest::connect(link, CollabGuestConfig::new(6, "observer").unwrap()).unwrap();
-    for msg in guest.drain_outbound() {
+    let link_removed = host.invite_link(CollabRole::ViewOnly).unwrap();
+    let link_active = host.invite_link(CollabRole::ViewOnly).unwrap();
+    let mut removed_guest = CollabGuest::connect(
+        link_removed,
+        CollabGuestConfig::new(6, "observer-removed").unwrap(),
+    )
+    .unwrap();
+    let mut active_guest = CollabGuest::connect(
+        link_active,
+        CollabGuestConfig::new(7, "observer-active").unwrap(),
+    )
+    .unwrap();
+    for msg in removed_guest.drain_outbound() {
         host.handle_sealed_guest_envelope(&msg.envelope, &[])
             .unwrap();
     }
-    for msg in host.drain_outbound() {
-        guest.handle_sealed_host_envelope(&msg.envelope).unwrap();
+    for msg in host.drain_peer_outbound(6) {
+        removed_guest
+            .handle_sealed_host_envelope(&msg.envelope)
+            .unwrap();
     }
-    assert_eq!(host.participants().len(), 2);
+    for msg in active_guest.drain_outbound() {
+        host.handle_sealed_guest_envelope(&msg.envelope, &[])
+            .unwrap();
+    }
+    for msg in host.drain_peer_outbound(7) {
+        active_guest
+            .handle_sealed_host_envelope(&msg.envelope)
+            .unwrap();
+    }
+    assert_eq!(host.participants().len(), 3);
 
+    // Removing peer 6 revokes its credentials and rekeys remaining active peer 7.
     assert!(host.remove_guest(6).unwrap());
-    assert_eq!(host.participants().len(), 1);
-    let _state_update = host.drain_outbound();
+    assert_eq!(host.participants().len(), 2);
+    for msg in host.drain_outbound() {
+        active_guest
+            .handle_sealed_host_envelope(&msg.envelope)
+            .unwrap();
+    }
 
     host.stop("session ended").unwrap();
     assert!(host.is_closed());
     let bye_batch = host.drain_outbound();
     assert_eq!(bye_batch.len(), 1);
-    let events = guest
+    let events = active_guest
         .handle_sealed_host_envelope(&bye_batch[0].envelope)
         .unwrap();
     assert_eq!(
@@ -1234,7 +1322,13 @@ fn host_remove_guest_and_graceful_stop_close_room_and_notify_peers() {
             reason: "session ended".to_owned(),
         }]
     );
-    assert_eq!(guest.phase(), GuestSyncPhase::Closed);
+    assert_eq!(active_guest.phase(), GuestSyncPhase::Closed);
+
+    // Removed guest 6 cannot decrypt post-revocation host traffic (including Bye).
+    assert!(matches!(
+        removed_guest.handle_sealed_host_envelope(&bye_batch[0].envelope),
+        Err(CollabError::CryptoFailed(_))
+    ));
     assert!(matches!(
         host.broadcast_entry(&sample_entry("after", "closed")),
         Err(CollabError::Protocol(_))

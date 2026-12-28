@@ -1,13 +1,19 @@
 //! Authoritative collaborative session host hub.
 //!
-//! [`CollabHost`] owns the symmetric [`CollabRoomKey`], optional [`CollabWriteToken`],
-//! bounded participant roster (`<= MAX_ROOM_PARTICIPANTS`), bounded outbound frame queue
-//! (`<= MAX_FRAME_QUEUE_DEPTH`), mandatory [`PayloadRedactor`] (`oms-redaction-kernel`),
-//! and the [`HostApprovalBoundary`] enforcing `RFC-0001 R16` (remote guests can NEVER forge
-//! or resolve host approvals).
+//! [`CollabHost`] owns the host's Ed25519 identity signing key, X25519 key-agreement secret,
+//! epoch-rotated broadcast [`CollabRoomKey`], individually revocable invite credentials,
+//! per-peer authenticated X25519/HKDF/Ed25519 sessions with bounded per-peer outbound queues
+//! and ack-paced snapshot streaming (`<= MAX_FRAME_QUEUE_DEPTH`), bounded participant roster
+//! (`<= MAX_ROOM_PARTICIPANTS`), mandatory [`PayloadRedactor`] (`oms-redaction-kernel`), and
+//! the [`HostApprovalBoundary`] enforcing `RFC-0001 R16` (remote guests can NEVER forge or
+//! resolve host approvals).
+
+mod admission;
+mod peer_state;
+mod redaction;
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     sync::Arc,
 };
@@ -18,19 +24,27 @@ use oms_contracts::{
 };
 use oms_sdk::{Clock, SystemClock, TrustedApprovalChannel, sanitize_terminal_text};
 
+use self::peer_state::{IssuedInvite, PeerSession, QueuedDelivery};
 use crate::{
     collab::{
         approval_boundary::HostApprovalBoundary,
         crypto::{
-            CollabEnvelopeCipher, CollabRoomId, CollabRoomKey, CollabWriteToken,
-            SealedCollabEnvelope,
+            AuthenticatedSealParams, CollabEnvelopeChannel, CollabEnvelopeCipher, CollabRoomId,
+            CollabRoomKey, CollabWriteToken, SealedCollabEnvelope,
         },
-        link::{CollabLink, format_collab_link, format_collab_web_link},
+        identity::{
+            CollabDhPublicKey, CollabDhSecret, CollabInviteId, CollabSigningKey,
+            CollabVerifyingKey, VERIFYING_KEY_BYTES,
+        },
+        link::{
+            CollabLink, CollabLinkAuth, format_authenticated_collab_link,
+            format_authenticated_collab_web_link, parse_collab_link,
+        },
         protocol::{
-            COLLAB_PROTO, CollabEntry, CollabFrame, CollabParticipant, CollabRole,
-            CollabSessionState, GuestCollabFrame, HOST_PEER_ID, HostCollabFrame,
-            MAX_FRAME_QUEUE_DEPTH, MAX_GUEST_PROMPT_BYTES, MAX_ROOM_PARTICIPANTS,
-            SNAPSHOT_CHUNK_MAX_ENTRIES, SNAPSHOT_CHUNK_TARGET_BYTES, shrink_replicated_entry,
+            CollabEntry, CollabFrame, CollabParticipant, CollabRole, CollabSessionState,
+            HOST_PEER_ID, HostCollabFrame, MAX_FRAME_QUEUE_DEPTH, MAX_ISSUED_INVITES,
+            MAX_REVOKED_CREDENTIALS, MAX_ROOM_PARTICIPANTS, WireBroadcastKey,
+            shrink_replicated_entry,
         },
         relay::RelayEnvelopeDelivery,
     },
@@ -55,7 +69,8 @@ pub struct CollabHostConfig {
     pub max_role: CollabRole,
     /// Maximum total participants including the host (clamped to [`MAX_ROOM_PARTICIPANTS`]).
     pub max_participants: usize,
-    /// Maximum queued outbound envelopes (clamped to [`MAX_FRAME_QUEUE_DEPTH`]).
+    /// Maximum queued outbound envelopes per broadcast stream or per peer (clamped to
+    /// [`MAX_FRAME_QUEUE_DEPTH`]).
     pub max_outbound_queue: usize,
 }
 
@@ -96,7 +111,7 @@ pub enum HostGuestAction {
         req_id: u64,
         command: String,
     },
-    /// Guest acknowledged snapshot chunk progress (no engine mutation).
+    /// Guest acknowledged snapshot chunk progress (advancing ack-paced chunk delivery).
     SnapshotAck {
         from_peer_id: u32,
         chunks_received: u32,
@@ -108,15 +123,22 @@ pub enum HostGuestAction {
 /// Authoritative hub for a live end-to-end encrypted collaborative session.
 pub struct CollabHost {
     room_id: CollabRoomId,
-    room_key: CollabRoomKey,
-    write_token: Option<CollabWriteToken>,
-    cipher: CollabEnvelopeCipher,
+    host_signing_key: CollabSigningKey,
+    host_dh_secret: CollabDhSecret,
+    broadcast_key: CollabRoomKey,
+    broadcast_key_epoch: u64,
+    broadcast_cipher: CollabEnvelopeCipher,
     config: CollabHostConfig,
     redactor: PayloadRedactor,
     approval_boundary: HostApprovalBoundary,
     clock: Arc<dyn Clock>,
     participants: BTreeMap<u32, CollabParticipant>,
-    outbound_queue: VecDeque<RelayEnvelopeDelivery>,
+    peer_sessions: BTreeMap<u32, PeerSession>,
+    issued_invites: BTreeMap<CollabInviteId, IssuedInvite>,
+    revoked_peers: BTreeSet<u32>,
+    revoked_guest_keys: BTreeSet<[u8; VERIFYING_KEY_BYTES]>,
+    broadcast_queue: VecDeque<QueuedDelivery>,
+    next_enqueue_order: u64,
     is_streaming: bool,
     active_run_id: Option<RunId>,
     model: Option<String>,
@@ -128,19 +150,21 @@ impl fmt::Debug for CollabHost {
         formatter
             .debug_struct("CollabHost")
             .field("room_id", &self.room_id)
-            .field("room_key", &self.room_key)
-            .field("write_token", &self.write_token)
+            .field("host_public_key", &self.host_signing_key.verifying_key())
+            .field("broadcast_key", &self.broadcast_key)
+            .field("broadcast_key_epoch", &self.broadcast_key_epoch)
             .field("session_id", &self.config.session_id)
             .field("participant_count", &self.participants.len())
-            .field("queued_outbound", &self.outbound_queue.len())
+            .field("issued_invite_count", &self.issued_invites.len())
+            .field("queued_broadcast", &self.broadcast_queue.len())
             .field("closed", &self.closed)
             .finish_non_exhaustive()
     }
 }
 
 impl CollabHost {
-    /// Open a new authoritative collab room with freshly generated cryptographic keys and a
-    /// strict local [`TrustedApprovalChannel`] (`RFC-0001 R16`).
+    /// Open a new authoritative collab room with freshly generated Ed25519/X25519/AES keys
+    /// and a strict local [`TrustedApprovalChannel`] (`RFC-0001 R16`).
     pub fn start(
         config: CollabHostConfig,
         redactor: PayloadRedactor,
@@ -165,11 +189,9 @@ impl CollabHost {
         config.max_outbound_queue = config.max_outbound_queue.clamp(1, MAX_FRAME_QUEUE_DEPTH);
 
         let room_id = CollabRoomId::generate()?;
-        let room_key = CollabRoomKey::generate()?;
-        let write_token = match config.max_role {
-            CollabRole::Control => Some(CollabWriteToken::generate()?),
-            CollabRole::ViewOnly => None,
-        };
+        let host_signing_key = CollabSigningKey::generate()?;
+        let host_dh_secret = CollabDhSecret::generate()?;
+        let broadcast_key = CollabRoomKey::generate()?;
 
         let mut participants = BTreeMap::new();
         let host_participant = CollabParticipant::new(
@@ -181,18 +203,25 @@ impl CollabHost {
         );
         participants.insert(HOST_PEER_ID, host_participant);
 
-        let cipher = CollabEnvelopeCipher::new(room_key.clone());
+        let broadcast_cipher = CollabEnvelopeCipher::new(broadcast_key.clone());
         Ok(Self {
             room_id,
-            room_key,
-            write_token,
-            cipher,
+            host_signing_key,
+            host_dh_secret,
+            broadcast_key,
+            broadcast_key_epoch: 1,
+            broadcast_cipher,
             config,
             redactor,
             approval_boundary: HostApprovalBoundary::new(trusted_approval_channel),
             clock,
             participants,
-            outbound_queue: VecDeque::new(),
+            peer_sessions: BTreeMap::new(),
+            issued_invites: BTreeMap::new(),
+            revoked_peers: BTreeSet::new(),
+            revoked_guest_keys: BTreeSet::new(),
+            broadcast_queue: VecDeque::new(),
+            next_enqueue_order: 1,
             is_streaming: false,
             active_run_id: None,
             model: None,
@@ -203,6 +232,21 @@ impl CollabHost {
     /// Validated room identifier.
     pub const fn room_id(&self) -> &CollabRoomId {
         &self.room_id
+    }
+
+    /// Authoritative host Ed25519 verifying key authenticating every host envelope.
+    pub fn host_public_key(&self) -> CollabVerifyingKey {
+        self.host_signing_key.verifying_key()
+    }
+
+    /// Authoritative host X25519 public key used for per-peer session agreement.
+    pub fn host_dh_public_key(&self) -> CollabDhPublicKey {
+        self.host_dh_secret.public_key()
+    }
+
+    /// Current broadcast key rotation epoch (`>= 1`, incremented on every participant removal).
+    pub const fn broadcast_key_epoch(&self) -> u64 {
+        self.broadcast_key_epoch
     }
 
     /// Maximum access role configured for this room.
@@ -225,57 +269,62 @@ impl CollabHost {
         &mut self.approval_boundary
     }
 
-    /// Mint an invite [`CollabLink`] for `requested_role`, failing closed if `Control` is
-    /// requested on a `ViewOnly` room.
-    pub fn invite_link(&self, requested_role: CollabRole) -> Result<CollabLink, CollabError> {
-        let token = match requested_role {
-            CollabRole::ViewOnly => None,
-            CollabRole::Control => {
-                let Some(token) = &self.write_token else {
-                    return Err(CollabError::PermissionDenied(
-                        "this room publishes view-only access; control link unavailable".to_owned(),
-                    ));
-                };
-                Some(token.clone())
-            }
-        };
-        let compact = format_collab_link(
+    /// Mint an individually revocable authenticated [`CollabLink`] for `requested_role`,
+    /// failing closed if `Control` is requested on a `ViewOnly` room or invite capacity is reached.
+    pub fn invite_link(&mut self, requested_role: CollabRole) -> Result<CollabLink, CollabError> {
+        let (invite_id, invite_key, write_token) = self.mint_invite_credential(requested_role)?;
+        let auth = self.link_auth(invite_id);
+        let compact = format_authenticated_collab_link(
             &self.config.relay_url,
             &self.room_id,
-            &self.room_key,
-            token.as_ref(),
+            &invite_key,
+            write_token.as_ref(),
+            &auth,
         )?;
-        crate::collab::link::parse_collab_link(compact.as_str())
+        parse_collab_link(compact.as_str())
     }
 
-    /// Format a browser deep link keeping room key and optional write token inside `#fragment`.
+    /// Format a browser deep link carrying an individually revocable invite strictly inside `#fragment`.
     pub fn web_invite_url(
-        &self,
+        &mut self,
         requested_role: CollabRole,
     ) -> Result<zeroize::Zeroizing<String>, CollabError> {
-        let Some(web_url) = &self.config.web_url else {
+        let Some(web_url) = self.config.web_url.clone() else {
             return Err(CollabError::InvalidLink(
                 "no collab web viewer base URL configured".to_owned(),
             ));
         };
-        let token = match requested_role {
-            CollabRole::ViewOnly => None,
-            CollabRole::Control => {
-                let Some(token) = &self.write_token else {
-                    return Err(CollabError::PermissionDenied(
-                        "this room publishes view-only access; control link unavailable".to_owned(),
-                    ));
-                };
-                Some(token)
-            }
-        };
-        format_collab_web_link(
+        let (invite_id, invite_key, write_token) = self.mint_invite_credential(requested_role)?;
+        let auth = self.link_auth(invite_id);
+        format_authenticated_collab_web_link(
             &self.config.relay_url,
-            web_url,
+            &web_url,
             &self.room_id,
-            &self.room_key,
-            token,
+            &invite_key,
+            write_token.as_ref(),
+            &auth,
         )
+    }
+
+    /// Explicitly revoke an issued invite credential by [`CollabInviteId`] so it cannot be
+    /// used to join or rejoin the room. If a guest is currently connected under this invite,
+    /// that guest is also removed and remaining peers are rekeyed.
+    pub fn revoke_invite(&mut self, invite_id: &CollabInviteId) -> Result<bool, CollabError> {
+        let (was_active, active_peer) = {
+            let Some(record) = self.issued_invites.get_mut(invite_id) else {
+                return Ok(false);
+            };
+            let was_active = !record.revoked;
+            record.revoked = true;
+            (was_active, record.claimed_by_peer)
+        };
+        if let Some(peer_id) = active_peer {
+            if self.participants.contains_key(&peer_id) {
+                let _ = self.remove_guest(peer_id)?;
+                return Ok(true);
+            }
+        }
+        Ok(was_active)
     }
 
     /// Snapshot of all current participants (host + connected guests).
@@ -289,7 +338,7 @@ impl CollabHost {
             session_id: self.config.session_id,
             branch_id: self.config.branch_id,
             is_streaming: self.is_streaming,
-            queued_messages: u32::try_from(self.outbound_queue.len()).unwrap_or(u32::MAX),
+            queued_messages: u32::try_from(self.queued_outbound_len()).unwrap_or(u32::MAX),
             model: self.model.clone(),
             active_run_id: self.active_run_id,
             participants: self.participants(),
@@ -308,7 +357,7 @@ impl CollabHost {
         self.active_run_id = active_run_id;
         self.model = model;
         let state = self.session_state();
-        self.enqueue_host_frame(HOST_PEER_ID, HostCollabFrame::State { state })
+        self.enqueue_broadcast_frame(HostCollabFrame::State { state })
     }
 
     /// Request a capability approval strictly on the host's local [`TrustedApprovalChannel`]
@@ -322,13 +371,10 @@ impl CollabHost {
         request: ApprovalRequest,
     ) -> Result<ApprovalDecision, CollabError> {
         self.ensure_open()?;
-        if self.outbound_queue.len() < self.config.max_outbound_queue {
-            self.enqueue_host_frame(
-                HOST_PEER_ID,
-                HostCollabFrame::Notice {
-                    message: "Host is awaiting local security approval.".to_owned(),
-                },
-            )?;
+        if self.broadcast_queue.len() < self.config.max_outbound_queue {
+            self.enqueue_broadcast_frame(HostCollabFrame::Notice {
+                message: "Host is awaiting local security approval.".to_owned(),
+            })?;
         }
         self.approval_boundary
             .request_local_host_approval(request)
@@ -341,49 +387,37 @@ impl CollabHost {
         let scrubbed_request = self.redact_host_ui_request(request)?;
         self.approval_boundary
             .register_guest_ui_request(scrubbed_request.clone())?;
-        self.enqueue_host_frame(
-            HOST_PEER_ID,
-            HostCollabFrame::UiRequest {
-                request: scrubbed_request,
-            },
-        )
+        self.enqueue_broadcast_frame(HostCollabFrame::UiRequest {
+            request: scrubbed_request,
+        })
     }
 
     /// Dismiss a pending non-security [`HostUiRequest`] and notify guests.
     pub fn dismiss_host_ui_request(&mut self, request_id: &str) -> Result<(), CollabError> {
         self.ensure_open()?;
         self.approval_boundary.dismiss_guest_ui_request(request_id);
-        self.enqueue_host_frame(
-            HOST_PEER_ID,
-            HostCollabFrame::UiRequestEnd {
-                request_id: request_id.to_owned(),
-            },
-        )
+        self.enqueue_broadcast_frame(HostCollabFrame::UiRequestEnd {
+            request_id: request_id.to_owned(),
+        })
     }
 
-    /// Redact, shrink to `<= 1 MiB`, encrypt, and enqueue an appended transcript entry.
+    /// Redact, shrink to `<= 1 MiB`, encrypt, sign, and enqueue an appended transcript entry.
     pub fn broadcast_entry(&mut self, entry: &CollabEntry) -> Result<(), CollabError> {
         self.ensure_open()?;
         let redacted = self.redact_entry(entry)?;
         let (bounded, _) = shrink_replicated_entry(&redacted)?;
-        self.enqueue_host_frame(HOST_PEER_ID, HostCollabFrame::Entry { entry: bounded })
+        self.enqueue_broadcast_frame(HostCollabFrame::Entry { entry: bounded })
     }
 
-    /// Redact, encrypt, and enqueue a public [`EngineEvent`].
+    /// Redact, encrypt, sign, and enqueue a public [`EngineEvent`].
     pub fn broadcast_event(&mut self, event: &EngineEvent) -> Result<(), CollabError> {
         self.ensure_open()?;
         let scrubbed = self.redact_engine_event(event)?;
-        self.enqueue_host_frame(HOST_PEER_ID, HostCollabFrame::Event { event: scrubbed })
+        self.enqueue_broadcast_frame(HostCollabFrame::Event { event: scrubbed })
     }
 
-    /// Decrypt, authenticate, anti-replay verify, and handle one inbound sealed guest envelope.
-    ///
-    /// Enforces:
-    /// 1. Valid guest peer ID (`!= 0`), valid room AAD, valid AES-256-GCM tag, monotonic seq.
-    /// 2. Protocol version match (`COLLAB_PROTO`), bounded participant count, constant-time
-    ///    write token authentication for `Control` vs `ViewOnly`.
-    /// 3. Strict `RFC-0001 R16` isolation via [`HostApprovalBoundary::validate_guest_frame`].
-    /// 4. Safe translation to non-approval [`EngineCommand`] values only.
+    /// Verify Ed25519 signature, decrypt with the peer's unique X25519+HKDF `g2h` subkey,
+    /// enforce monotonic anti-replay, and handle one inbound sealed guest envelope.
     pub fn handle_sealed_guest_envelope(
         &mut self,
         envelope: &SealedCollabEnvelope,
@@ -395,21 +429,28 @@ impl CollabHost {
                 "guest envelope cannot use reserved host peer id 0".to_owned(),
             ));
         }
-
-        let plaintext = self.cipher.open_ordered(envelope, &self.room_id)?;
-        let frame: CollabFrame = serde_json::from_slice(&plaintext).map_err(|err| {
-            CollabError::Protocol(format!("malformed guest collab frame JSON: {err}"))
-        })?;
-        let CollabFrame::Guest(guest_frame) = frame else {
+        if envelope.target_peer_id != HOST_PEER_ID {
             return Err(CollabError::Protocol(
-                "guest peer sent host-direction frame".to_owned(),
+                "guest envelope must target host peer id 0".to_owned(),
             ));
-        };
+        }
 
-        self.handle_guest_frame(envelope.sender_peer_id, guest_frame, initial_snapshot)
+        match envelope.channel {
+            CollabEnvelopeChannel::GuestHello => {
+                self.handle_guest_hello_envelope(envelope, initial_snapshot)
+            }
+            CollabEnvelopeChannel::GuestUnicast => self.handle_guest_unicast_envelope(envelope),
+            CollabEnvelopeChannel::HostBroadcast | CollabEnvelopeChannel::HostUnicast => Err(
+                CollabError::Protocol("guest peer sent host-channel envelope".to_owned()),
+            ),
+        }
     }
 
-    /// Remove a departed guest from the roster, anti-replay window, and broadcast updated state.
+    /// Cryptographically revoke and remove a guest from the room:
+    /// 1. Removes the peer from the roster, active sessions, and pending queues.
+    /// 2. Permanently revokes the peer ID, its Ed25519 guest key, and its [`CollabInviteId`].
+    /// 3. Rotates the room broadcast key to a fresh CSPRNG epoch and delivers per-peer
+    ///    unicast `Rekey` frames to every remaining active peer before broadcasting updated state.
     pub fn remove_guest(&mut self, peer_id: u32) -> Result<bool, CollabError> {
         if peer_id == HOST_PEER_ID {
             return Err(CollabError::InvalidArgument(
@@ -417,290 +458,199 @@ impl CollabHost {
             ));
         }
         let existed = self.participants.remove(&peer_id).is_some();
-        self.cipher.clear_sender(peer_id);
-        self.outbound_queue
-            .retain(|delivery| delivery.target_peer_id != peer_id);
-        if existed && !self.closed && self.outbound_queue.len() < self.config.max_outbound_queue {
-            let state = self.session_state();
-            self.enqueue_host_frame(HOST_PEER_ID, HostCollabFrame::State { state })?;
+        let removed_session = self.peer_sessions.remove(&peer_id);
+        if !existed {
+            return Ok(false);
         }
-        Ok(existed)
+
+        if let Some(session) = removed_session {
+            if let Some(invite) = self.issued_invites.get_mut(&session.invite_id) {
+                invite.revoked = true;
+            }
+            if self.revoked_guest_keys.len() < MAX_REVOKED_CREDENTIALS {
+                self.revoked_guest_keys
+                    .insert(*session.guest_verifying_key.as_bytes());
+            }
+        }
+        if self.revoked_peers.len() < MAX_REVOKED_CREDENTIALS {
+            self.revoked_peers.insert(peer_id);
+        }
+
+        if !self.closed {
+            self.rotate_broadcast_key_and_rekey_peers()?;
+            if self.broadcast_queue.len() < self.config.max_outbound_queue {
+                let state = self.session_state();
+                self.enqueue_broadcast_frame(HostCollabFrame::State { state })?;
+            }
+        }
+        Ok(true)
     }
 
-    /// Drain all queued outbound sealed envelopes for delivery to [`crate::collab::CollabRelayClient`].
+    /// Drain all queued outbound sealed envelopes (both per-peer unicasts and room broadcasts)
+    /// in exact causal enqueue order for delivery to [`crate::collab::CollabRelayClient`].
     pub fn drain_outbound(&mut self) -> Vec<RelayEnvelopeDelivery> {
-        self.outbound_queue.drain(..).collect()
+        let mut combined: Vec<QueuedDelivery> = self.broadcast_queue.drain(..).collect();
+        for session in self.peer_sessions.values_mut() {
+            combined.extend(session.drain_queued());
+        }
+        combined.sort_by_key(|item| item.enqueue_order);
+        combined.into_iter().map(|item| item.delivery).collect()
     }
 
-    /// Current number of queued outbound sealed envelopes.
+    /// Drain only queued broadcast envelopes without disturbing per-peer unicast queues.
+    pub fn drain_broadcast_outbound(&mut self) -> Vec<RelayEnvelopeDelivery> {
+        self.broadcast_queue
+            .drain(..)
+            .map(|item| item.delivery)
+            .collect()
+    }
+
+    /// Drain only queued unicast envelopes for a specific peer (`peer_id >= 1`).
+    pub fn drain_peer_outbound(&mut self, peer_id: u32) -> Vec<RelayEnvelopeDelivery> {
+        let Some(session) = self.peer_sessions.get_mut(&peer_id) else {
+            return Vec::new();
+        };
+        session
+            .drain_queued()
+            .into_iter()
+            .map(|item| item.delivery)
+            .collect()
+    }
+
+    /// Current total number of queued outbound sealed envelopes across broadcast and peer queues.
     pub fn queued_outbound_len(&self) -> usize {
-        self.outbound_queue.len()
+        let peer_total = self.peer_sessions.values().fold(0_usize, |acc, session| {
+            acc.saturating_add(session.queued_len())
+        });
+        self.broadcast_queue.len().saturating_add(peer_total)
     }
 
-    /// Stop the room gracefully, broadcasting a `Bye` frame before marking closed.
+    /// Current number of queued room-wide broadcast envelopes.
+    pub fn queued_broadcast_len(&self) -> usize {
+        self.broadcast_queue.len()
+    }
+
+    /// Current number of queued unicast envelopes waiting for `peer_id`.
+    pub fn queued_peer_outbound_len(&self, peer_id: u32) -> usize {
+        self.peer_sessions
+            .get(&peer_id)
+            .map_or(0, PeerSession::queued_len)
+    }
+
+    /// Stop the room gracefully, broadcasting a signed `Bye` frame before marking closed.
     pub fn stop(&mut self, reason: impl Into<String>) -> Result<(), CollabError> {
         if self.closed {
             return Ok(());
         }
         let reason_text = truncate_utf8_bytes(&sanitize_terminal_text(&reason.into()), 256);
-        if self.outbound_queue.len() >= self.config.max_outbound_queue {
-            self.outbound_queue.pop_front();
+        if self.broadcast_queue.len() >= self.config.max_outbound_queue {
+            let _ = self.broadcast_queue.pop_front();
         }
-        self.enqueue_host_frame(
-            HOST_PEER_ID,
-            HostCollabFrame::Bye {
-                reason: reason_text,
-            },
-        )?;
+        self.enqueue_broadcast_frame(HostCollabFrame::Bye {
+            reason: reason_text,
+        })?;
         self.closed = true;
         Ok(())
     }
 
-    fn handle_guest_frame(
+    fn mint_invite_credential(
         &mut self,
-        peer_id: u32,
-        frame: GuestCollabFrame,
-        initial_snapshot: &[CollabEntry],
-    ) -> Result<HostGuestAction, CollabError> {
-        if let GuestCollabFrame::Hello {
-            proto,
-            name,
-            write_token,
-        } = frame
-        {
-            return self.handle_guest_hello(
-                peer_id,
-                proto,
-                &name,
-                write_token.as_ref(),
-                initial_snapshot,
-            );
-        }
-
-        let Some(participant) = self.participants.get(&peer_id) else {
-            return Err(CollabError::PermissionDenied(format!(
-                "peer {peer_id} has not completed hello handshake"
-            )));
-        };
-        let role = participant.role;
-
-        // Enforce R16 approval isolation and role permissions before any command translation.
-        self.approval_boundary.validate_guest_frame(role, &frame)?;
-
-        match frame {
-            GuestCollabFrame::Prompt { text, .. } => {
-                if text.len() > MAX_GUEST_PROMPT_BYTES {
-                    return Err(CollabError::FrameTooLarge {
-                        actual_bytes: text.len(),
-                        limit_bytes: MAX_GUEST_PROMPT_BYTES,
-                    });
-                }
-                let cleaned = sanitize_terminal_text(&text);
-                Ok(HostGuestAction::EngineCommand {
-                    from_peer_id: peer_id,
-                    command: EngineCommand::SubmitUserMessage {
-                        session_id: self.config.session_id,
-                        text: cleaned,
-                        attachments: Vec::new(),
-                    },
-                })
-            }
-            GuestCollabFrame::Steer { run_id, text } => {
-                if text.len() > MAX_GUEST_PROMPT_BYTES {
-                    return Err(CollabError::FrameTooLarge {
-                        actual_bytes: text.len(),
-                        limit_bytes: MAX_GUEST_PROMPT_BYTES,
-                    });
-                }
-                Ok(HostGuestAction::EngineCommand {
-                    from_peer_id: peer_id,
-                    command: EngineCommand::SteerTurn {
-                        session_id: self.config.session_id,
-                        run_id,
-                        text: sanitize_terminal_text(&text),
-                    },
-                })
-            }
-            GuestCollabFrame::Cancel { run_id, reason } => Ok(HostGuestAction::EngineCommand {
-                from_peer_id: peer_id,
-                command: EngineCommand::CancelTurn {
-                    session_id: self.config.session_id,
-                    run_id,
-                    reason: truncate_utf8_bytes(&sanitize_terminal_text(&reason), 256),
-                },
-            }),
-            GuestCollabFrame::UiResponse { response } => Ok(HostGuestAction::EngineCommand {
-                from_peer_id: peer_id,
-                command: EngineCommand::RespondHostUi { response },
-            }),
-            GuestCollabFrame::SlashCommand { req_id, command } => {
-                if command.len() > 4096 {
-                    return Err(CollabError::FrameTooLarge {
-                        actual_bytes: command.len(),
-                        limit_bytes: 4096,
-                    });
-                }
-                Ok(HostGuestAction::SlashCommand {
-                    from_peer_id: peer_id,
-                    req_id,
-                    command: sanitize_terminal_text(&command),
-                })
-            }
-            GuestCollabFrame::SnapshotAck { chunks_received } => Ok(HostGuestAction::SnapshotAck {
-                from_peer_id: peer_id,
-                chunks_received,
-            }),
-            GuestCollabFrame::Hello { .. } | GuestCollabFrame::AttemptApprovalDecision { .. } => {
-                Err(CollabError::ApprovalIsolationViolation(
-                    "forbidden frame reached post-validation dispatch".to_owned(),
-                ))
-            }
-        }
-    }
-
-    fn handle_guest_hello(
-        &mut self,
-        peer_id: u32,
-        proto: u32,
-        raw_name: &str,
-        presented_token: Option<&crate::collab::protocol::WireWriteToken>,
-        initial_snapshot: &[CollabEntry],
-    ) -> Result<HostGuestAction, CollabError> {
-        if proto != COLLAB_PROTO {
-            return Err(CollabError::Protocol(format!(
-                "unsupported collab protocol version {proto}; expected {COLLAB_PROTO}"
-            )));
-        }
-        if !self.participants.contains_key(&peer_id)
-            && self.participants.len() >= self.config.max_participants
-        {
-            return Err(CollabError::CapacityExceeded(format!(
-                "room reached participant limit of {}",
-                self.config.max_participants
-            )));
-        }
-
-        let role = self.authenticate_guest_role(presented_token)?;
-        let participant =
-            CollabParticipant::new(peer_id, raw_name, false, role, self.clock.now_unix_ms());
-        self.participants.insert(peer_id, participant.clone());
-
-        // Redact and shrink all initial snapshot entries before enqueuing Welcome + chunks.
-        let mut prepared_entries = Vec::with_capacity(initial_snapshot.len());
-        for entry in initial_snapshot {
-            let redacted = self.redact_entry(entry)?;
-            let (bounded, _) = shrink_replicated_entry(&redacted)?;
-            prepared_entries.push(bounded);
-        }
-
-        let entry_count = u32::try_from(prepared_entries.len()).unwrap_or(u32::MAX);
-        let state = self.session_state();
-        self.enqueue_host_frame(
-            peer_id,
-            HostCollabFrame::Welcome {
-                proto: COLLAB_PROTO,
-                assigned_peer_id: peer_id,
-                role,
-                state,
-                entry_count,
-            },
-        )?;
-
-        self.enqueue_snapshot_chunks(peer_id, &prepared_entries)?;
-        Ok(HostGuestAction::GuestJoined { participant })
-    }
-
-    fn authenticate_guest_role(
-        &self,
-        presented_token: Option<&crate::collab::protocol::WireWriteToken>,
-    ) -> Result<CollabRole, CollabError> {
-        let Some(wire_token) = presented_token else {
-            return Ok(CollabRole::ViewOnly);
-        };
-        let Some(expected) = &self.write_token else {
+        requested_role: CollabRole,
+    ) -> Result<(CollabInviteId, CollabRoomKey, Option<CollabWriteToken>), CollabError> {
+        self.ensure_open()?;
+        if requested_role == CollabRole::Control && self.config.max_role != CollabRole::Control {
             return Err(CollabError::PermissionDenied(
-                "write token rejected: room is configured for view-only access".to_owned(),
+                "this room publishes view-only access; control link unavailable".to_owned(),
             ));
+        }
+        if self.issued_invites.len() >= MAX_ISSUED_INVITES {
+            return Err(CollabError::CapacityExceeded(format!(
+                "room reached maximum of {MAX_ISSUED_INVITES} issued invite credentials"
+            )));
+        }
+
+        let invite_id = CollabInviteId::generate()?;
+        let invite_key = CollabRoomKey::generate()?;
+        let write_token = match requested_role {
+            CollabRole::Control => Some(CollabWriteToken::generate()?),
+            CollabRole::ViewOnly => None,
         };
-        let decoded = CollabWriteToken::from_base64url(wire_token.as_str()).map_err(|_| {
-            CollabError::PermissionDenied("malformed write token in guest hello".to_owned())
-        })?;
-        if expected.ct_eq_token(&decoded) {
-            Ok(CollabRole::Control)
-        } else {
-            Err(CollabError::PermissionDenied(
-                "invalid write token in guest hello".to_owned(),
-            ))
+        self.issued_invites.insert(
+            invite_id,
+            IssuedInvite {
+                invite_key: invite_key.clone(),
+                role: requested_role,
+                write_token: write_token.clone(),
+                claimed_by_peer: None,
+                revoked: false,
+            },
+        );
+        Ok((invite_id, invite_key, write_token))
+    }
+
+    fn link_auth(&self, invite_id: CollabInviteId) -> CollabLinkAuth {
+        CollabLinkAuth {
+            host_public_key: self.host_signing_key.verifying_key(),
+            host_dh_public: self.host_dh_secret.public_key(),
+            invite_id,
         }
     }
 
-    fn enqueue_snapshot_chunks(
-        &mut self,
-        target_peer_id: u32,
-        entries: &[CollabEntry],
-    ) -> Result<(), CollabError> {
-        if entries.is_empty() {
-            return self.enqueue_host_frame(
-                target_peer_id,
-                HostCollabFrame::SnapshotChunk {
-                    chunk_index: 0,
-                    entries: Vec::new(),
-                    is_final: true,
-                },
-            );
-        }
+    fn rotate_broadcast_key_and_rekey_peers(&mut self) -> Result<(), CollabError> {
+        let new_epoch = self
+            .broadcast_key_epoch
+            .checked_add(1)
+            .ok_or(CollabError::SequenceExhausted)?;
+        let new_broadcast_key = CollabRoomKey::generate()?;
+        self.broadcast_key = new_broadcast_key.clone();
+        self.broadcast_key_epoch = new_epoch;
+        self.broadcast_cipher
+            .rotate_key_preserving_send_seq(new_broadcast_key);
 
-        let mut chunk: Vec<CollabEntry> = Vec::new();
-        let mut chunk_bytes: usize = 0;
-        let mut chunk_index: u32 = 0;
-
-        for (idx, entry) in entries.iter().enumerate() {
-            let entry_bytes = serde_json::to_vec(entry)
-                .map_err(|err| CollabError::Protocol(format!("serialize entry failed: {err}")))?
-                .len();
-            let would_exceed = !chunk.is_empty()
-                && (chunk.len() >= SNAPSHOT_CHUNK_MAX_ENTRIES
-                    || chunk_bytes.saturating_add(entry_bytes) > SNAPSHOT_CHUNK_TARGET_BYTES);
-            if would_exceed {
-                let outgoing = std::mem::take(&mut chunk);
-                self.enqueue_host_frame(
-                    target_peer_id,
-                    HostCollabFrame::SnapshotChunk {
-                        chunk_index,
-                        entries: outgoing,
-                        is_final: false,
-                    },
-                )?;
-                chunk_index = chunk_index.checked_add(1).ok_or_else(|| {
-                    CollabError::CapacityExceeded("snapshot chunk counter overflowed".to_owned())
-                })?;
-                chunk_bytes = 0;
-            }
-            chunk.push(entry.clone());
-            chunk_bytes = chunk_bytes.saturating_add(entry_bytes);
-            if idx.saturating_add(1) == entries.len() {
-                let outgoing = std::mem::take(&mut chunk);
-                self.enqueue_host_frame(
-                    target_peer_id,
-                    HostCollabFrame::SnapshotChunk {
-                        chunk_index,
-                        entries: outgoing,
-                        is_final: true,
-                    },
-                )?;
-            }
+        let active_peers: Vec<u32> = self.peer_sessions.keys().copied().collect();
+        for peer_id in active_peers {
+            let Some(mut session) = self.peer_sessions.remove(&peer_id) else {
+                continue;
+            };
+            let result = self.enqueue_peer_rekey(peer_id, &mut session, new_epoch);
+            self.peer_sessions.insert(peer_id, session);
+            result?;
         }
         Ok(())
     }
 
-    fn enqueue_host_frame(
+    fn enqueue_peer_rekey(
         &mut self,
-        target_peer_id: u32,
-        host_frame: HostCollabFrame,
+        peer_id: u32,
+        session: &mut PeerSession,
+        key_epoch: u64,
     ) -> Result<(), CollabError> {
-        if self.outbound_queue.len() >= self.config.max_outbound_queue {
+        let order = self.allocate_enqueue_order()?;
+        let envelope = self.seal_peer_unicast_envelope(
+            &mut session.h2g_cipher,
+            peer_id,
+            HostCollabFrame::Rekey {
+                key_epoch,
+                broadcast_key: WireBroadcastKey::from_key(&self.broadcast_key),
+            },
+            false,
+        )?;
+        let queued = QueuedDelivery {
+            enqueue_order: order,
+            delivery: RelayEnvelopeDelivery::to_peer(peer_id, envelope)?,
+        };
+        if session.outbound_queue.len() < self.config.max_outbound_queue {
+            session.outbound_queue.push_back(queued);
+        } else {
+            session.pending_rekey = Some(queued);
+        }
+        Ok(())
+    }
+
+    fn enqueue_broadcast_frame(&mut self, host_frame: HostCollabFrame) -> Result<(), CollabError> {
+        if self.broadcast_queue.len() >= self.config.max_outbound_queue {
             return Err(CollabError::CapacityExceeded(format!(
-                "outbound collab frame queue reached cap of {}",
+                "outbound collab broadcast queue reached cap of {}",
                 self.config.max_outbound_queue
             )));
         }
@@ -709,79 +659,59 @@ impl CollabHost {
             .map_err(|err| CollabError::Protocol(format!("serialize host frame failed: {err}")))?;
         // Final mandatory redaction guard on the serialized payload bytes before encryption (CS-55).
         let scrubbed = self.redactor.redact_bytes(&plaintext)?;
-        let envelope = self
-            .cipher
-            .seal_next(&self.room_id, HOST_PEER_ID, &scrubbed.value)?;
-        self.outbound_queue.push_back(RelayEnvelopeDelivery {
-            target_peer_id,
-            envelope,
+        let order = self.allocate_enqueue_order()?;
+        let params = AuthenticatedSealParams {
+            channel: CollabEnvelopeChannel::HostBroadcast,
+            room_id: &self.room_id,
+            key_epoch: self.broadcast_key_epoch,
+            sender_peer_id: HOST_PEER_ID,
+            target_peer_id: HOST_PEER_ID,
+            handshake: None,
+        };
+        let envelope = self.broadcast_cipher.seal_signed_next(
+            &params,
+            &self.host_signing_key,
+            &scrubbed.value,
+        )?;
+        self.broadcast_queue.push_back(QueuedDelivery {
+            enqueue_order: order,
+            delivery: RelayEnvelopeDelivery::broadcast(envelope),
         });
         Ok(())
     }
 
-    fn redact_entry(&self, entry: &CollabEntry) -> Result<CollabEntry, CollabError> {
-        let content = self.redactor.redact_str(&entry.content)?.value;
-        let metadata = match &entry.metadata {
-            Some(meta) => Some(self.redactor.redact_json_value(meta)?.value),
-            None => None,
+    pub(super) fn seal_peer_unicast_envelope(
+        &self,
+        h2g_cipher: &mut CollabEnvelopeCipher,
+        peer_id: u32,
+        host_frame: HostCollabFrame,
+        redact_serialized_bytes: bool,
+    ) -> Result<SealedCollabEnvelope, CollabError> {
+        let wire_frame = CollabFrame::Host(host_frame);
+        let plaintext = serde_json::to_vec(&wire_frame)
+            .map_err(|err| CollabError::Protocol(format!("serialize host frame failed: {err}")))?;
+        let final_bytes = if redact_serialized_bytes {
+            self.redactor.redact_bytes(&plaintext)?.value
+        } else {
+            plaintext
         };
-        Ok(CollabEntry {
-            id: entry.id.clone(),
-            parent_id: entry.parent_id.clone(),
-            entry_type: entry.entry_type.clone(),
-            timestamp_unix_ms: entry.timestamp_unix_ms,
-            content,
-            metadata,
-        })
+        let params = AuthenticatedSealParams {
+            channel: CollabEnvelopeChannel::HostUnicast,
+            room_id: &self.room_id,
+            key_epoch: 0,
+            sender_peer_id: HOST_PEER_ID,
+            target_peer_id: peer_id,
+            handshake: None,
+        };
+        h2g_cipher.seal_signed_next(&params, &self.host_signing_key, &final_bytes)
     }
 
-    fn redact_engine_event(&self, event: &EngineEvent) -> Result<EngineEvent, CollabError> {
-        let json = serde_json::to_value(event)
-            .map_err(|err| CollabError::Protocol(format!("encode engine event failed: {err}")))?;
-        let scrubbed = self.redactor.redact_json_value(&json)?.value;
-        serde_json::from_value(scrubbed)
-            .map_err(|err| CollabError::Protocol(format!("decode redacted event failed: {err}")))
-    }
-
-    fn redact_host_ui_request(&self, request: HostUiRequest) -> Result<HostUiRequest, CollabError> {
-        match request {
-            HostUiRequest::SelectOption {
-                request_id,
-                prompt,
-                options,
-            } => {
-                let mut scrubbed_options = Vec::with_capacity(options.len());
-                for option in options {
-                    scrubbed_options.push(self.redactor.redact_str(&option)?.value);
-                }
-                Ok(HostUiRequest::SelectOption {
-                    request_id,
-                    prompt: self.redactor.redact_str(&prompt)?.value,
-                    options: scrubbed_options,
-                })
-            }
-            HostUiRequest::PromptInput {
-                request_id,
-                prompt,
-                placeholder,
-            } => Ok(HostUiRequest::PromptInput {
-                request_id,
-                prompt: self.redactor.redact_str(&prompt)?.value,
-                placeholder: match placeholder {
-                    Some(text) => Some(self.redactor.redact_str(&text)?.value),
-                    None => None,
-                },
-            }),
-            HostUiRequest::Notify {
-                request_id,
-                title,
-                body,
-            } => Ok(HostUiRequest::Notify {
-                request_id,
-                title: self.redactor.redact_str(&title)?.value,
-                body: self.redactor.redact_str(&body)?.value,
-            }),
-        }
+    pub(super) fn allocate_enqueue_order(&mut self) -> Result<u64, CollabError> {
+        let current = self.next_enqueue_order;
+        self.next_enqueue_order = current
+            .checked_add(1)
+            .ok_or(CollabError::SequenceExhausted)?;
+        Ok(current)
     }
 
     fn ensure_open(&self) -> Result<(), CollabError> {

@@ -1,8 +1,8 @@
 //! Wire protocol types, bounded replication shrinking, and role/participant DTOs for collab.
 //!
 //! Defines [`CollabRole`], [`CollabParticipant`], [`GuestCollabFrame`], [`HostCollabFrame`],
-//! [`CollabFrame`], and [`shrink_replicated_entry`] enforcing hard 1 MiB payload bounds
-//! (`CS-37`) and bounded participant/queue limits.
+//! [`CollabFrame`], [`WireBroadcastKey`], and [`shrink_replicated_entry`] enforcing hard 1 MiB
+//! payload bounds (`CS-37`) and bounded participant/queue limits.
 
 use std::fmt;
 
@@ -11,7 +11,10 @@ use oms_sdk::sanitize_terminal_text;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::error::{CollabError, truncate_utf8_bytes};
+use crate::{
+    collab::crypto::{CollabRoomKey, ROOM_KEY_BYTES},
+    error::{CollabError, truncate_utf8_bytes},
+};
 
 /// Wire protocol version negotiated in `hello` / `welcome`.
 pub const COLLAB_PROTO: u32 = 5;
@@ -31,8 +34,17 @@ pub const MAX_PARTICIPANT_NAME_BYTES: usize = 64;
 /// Maximum simultaneous participants in a single collab room (including the host, `CS-37`).
 pub const MAX_ROOM_PARTICIPANTS: usize = 32;
 
-/// Maximum queued outbound frames per room / per peer (`CS-37`).
+/// Maximum queued outbound frames per broadcast stream or per peer (`CS-37`).
 pub const MAX_FRAME_QUEUE_DEPTH: usize = 256;
+
+/// Default in-flight snapshot chunk window paced by `snapshot-ack` frames (`CS-37`).
+pub const DEFAULT_SNAPSHOT_ACK_WINDOW: usize = 16;
+
+/// Maximum individually revocable invites issued by a single host room (`CS-37`).
+pub const MAX_ISSUED_INVITES: usize = 256;
+
+/// Maximum revoked peer IDs and guest identity keys retained per room (`CS-37`).
+pub const MAX_REVOKED_CREDENTIALS: usize = 512;
 
 /// Maximum held live frames buffered on a guest while awaiting the final snapshot chunk (`CS-37`).
 pub const MAX_GUEST_HELD_FRAMES: usize = 512;
@@ -61,9 +73,9 @@ pub const COLLAB_ENTRY_OMITTED_TYPE: &str = "collab-entry-too-large";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CollabRole {
-    /// Read-only observer joined via a bare room-key link.
+    /// Read-only observer joined via a bare view-only invite link.
     ViewOnly,
-    /// Interactive contributor joined via a room-key + write-token link (still R16-isolated).
+    /// Interactive contributor joined via a control invite link (still R16-isolated).
     Control,
 }
 
@@ -169,6 +181,30 @@ impl fmt::Debug for WireWriteToken {
     }
 }
 
+/// Secret-redacted 256-bit room broadcast key delivered strictly inside per-peer unicast
+/// `Welcome` and `Rekey` frames (`CS-54`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(transparent)]
+pub struct WireBroadcastKey([u8; ROOM_KEY_BYTES]);
+
+impl WireBroadcastKey {
+    /// Construct from a [`CollabRoomKey`].
+    pub const fn from_key(key: &CollabRoomKey) -> Self {
+        Self(*key.as_bytes())
+    }
+
+    /// Convert back into a [`CollabRoomKey`].
+    pub const fn to_room_key(&self) -> CollabRoomKey {
+        CollabRoomKey::from_bytes(self.0)
+    }
+}
+
+impl fmt::Debug for WireBroadcastKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("WireBroadcastKey([REDACTED])")
+    }
+}
+
 /// Guest -> Host encrypted protocol frame.
 ///
 /// Notice `AttemptApprovalDecision` is modelled explicitly on the wire grammar so a malicious
@@ -213,19 +249,28 @@ pub enum GuestCollabFrame {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "kebab-case")]
 pub enum HostCollabFrame {
-    /// Authoritative handshake reply assigning peer identity, role, and snapshot entry count.
+    /// Authoritative handshake reply assigning peer identity, role, snapshot entry count, and
+    /// the current epoch broadcast key (sent strictly over the peer's unicast `h2g` channel).
     Welcome {
         proto: u32,
         assigned_peer_id: u32,
         role: CollabRole,
         state: CollabSessionState,
         entry_count: u32,
+        key_epoch: u64,
+        broadcast_key: WireBroadcastKey,
     },
     /// Targeted chunk of initial transcript entries paced by `snapshot-ack`.
     SnapshotChunk {
         chunk_index: u32,
         entries: Vec<CollabEntry>,
         is_final: bool,
+    },
+    /// Per-peer broadcast key rotation emitted on participant revocation so removed peers
+    /// cannot decrypt post-revocation room traffic.
+    Rekey {
+        key_epoch: u64,
+        broadcast_key: WireBroadcastKey,
     },
     /// Incremental appended session entry.
     Entry { entry: CollabEntry },

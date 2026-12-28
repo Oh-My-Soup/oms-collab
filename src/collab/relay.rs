@@ -5,6 +5,11 @@
 //! [`oms_contracts::RedirectPolicy::DenyAll`] and pre-validated socket addresses from
 //! [`SsrfGuard`] (`RFC-0001 R19/B5`).
 //!
+//! Delivery targets explicitly distinguish [`RelayDeliveryTarget::Host`] (host-only unicast),
+//! [`RelayDeliveryTarget::Peer`] (single-guest unicast), and [`RelayDeliveryTarget::Broadcast`]
+//! (host broadcast to all guests), preventing guest `Hello` frames carrying `write_token` from
+//! ever colliding with broadcast routing.
+//!
 //! The relay sees only opaque encrypted envelopes ([`SealedCollabEnvelope`]); room keys and
 //! write tokens never touch any HTTP header, query string, path, or body.
 
@@ -17,7 +22,10 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
-    collab::crypto::{CollabRoomId, MAX_SEALED_ENVELOPE_BYTES, SealedCollabEnvelope},
+    collab::{
+        crypto::{CollabRoomId, MAX_SEALED_ENVELOPE_BYTES, SealedCollabEnvelope},
+        protocol::HOST_PEER_ID,
+    },
     error::CollabError,
     ssrf::{
         BrokerFencingEpochs, BrokerSecretInjection, DEFAULT_HTTP_TIMEOUT_MS, PinnedHttpRequest,
@@ -77,14 +85,129 @@ impl CollabRelayConfig {
     }
 }
 
-/// Outbound sealed envelope posted to the relay for broadcast (`target_peer_id = 0`) or a
-/// specific peer (`target_peer_id > 0`).
+/// Explicit routing target for an outbound sealed relay envelope.
+///
+/// Strictly separates host-only unicast ([`Self::Host`]), single-guest unicast ([`Self::Peer`]),
+/// and host->guest broadcast ([`Self::Broadcast`]) so guest `Hello` frames can never collide
+/// with room-wide broadcasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RelayDeliveryTarget {
+    /// Deliver exclusively to the authoritative room host (never fanned out to guests).
+    Host,
+    /// Deliver exclusively to one specific guest peer (`peer_id >= 1`).
+    Peer { peer_id: u32 },
+    /// Broadcast from the authoritative host to all connected guest peers.
+    Broadcast,
+}
+
+impl RelayDeliveryTarget {
+    /// Construct a validated guest unicast target, rejecting reserved `HOST_PEER_ID (0)`.
+    pub fn peer(peer_id: u32) -> Result<Self, CollabError> {
+        if peer_id == HOST_PEER_ID {
+            return Err(CollabError::InvalidArgument(
+                "RelayDeliveryTarget::Peer requires peer_id >= 1; use RelayDeliveryTarget::Host for host unicast".to_owned(),
+            ));
+        }
+        Ok(Self::Peer { peer_id })
+    }
+
+    /// Validate invariants on an existing target before relay transmission.
+    pub fn validate(self) -> Result<(), CollabError> {
+        if matches!(self, Self::Peer { peer_id } if peer_id == HOST_PEER_ID) {
+            return Err(CollabError::InvalidArgument(
+                "RelayDeliveryTarget::Peer cannot target reserved host peer id 0".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Recipient identity supplied when polling inbound envelopes from the relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RelayRecipient {
+    /// Authoritative room host: receives strictly [`RelayDeliveryTarget::Host`] envelopes.
+    Host,
+    /// Specific guest peer (`peer_id >= 1`): receives [`RelayDeliveryTarget::Broadcast`] and
+    /// [`RelayDeliveryTarget::Peer { peer_id }`] envelopes only (never host-unicast frames).
+    Peer { peer_id: u32 },
+}
+
+impl RelayRecipient {
+    /// Construct a validated guest recipient (`peer_id >= 1`).
+    pub fn peer(peer_id: u32) -> Result<Self, CollabError> {
+        if peer_id == HOST_PEER_ID {
+            return Err(CollabError::InvalidArgument(
+                "RelayRecipient::Peer requires peer_id >= 1; use RelayRecipient::Host".to_owned(),
+            ));
+        }
+        Ok(Self::Peer { peer_id })
+    }
+
+    /// Whether a relay frame addressed to `target` may be delivered to this recipient.
+    pub const fn accepts(self, target: RelayDeliveryTarget) -> bool {
+        match (self, target) {
+            (Self::Host, RelayDeliveryTarget::Host)
+            | (Self::Peer { .. }, RelayDeliveryTarget::Broadcast) => true,
+            (
+                Self::Peer {
+                    peer_id: recipient_peer,
+                },
+                RelayDeliveryTarget::Peer { peer_id },
+            ) => recipient_peer == peer_id,
+            (Self::Host, RelayDeliveryTarget::Broadcast | RelayDeliveryTarget::Peer { .. })
+            | (Self::Peer { .. }, RelayDeliveryTarget::Host) => false,
+        }
+    }
+
+    fn query_value(self) -> Result<String, CollabError> {
+        match self {
+            Self::Host => Ok("host".to_owned()),
+            Self::Peer { peer_id } => {
+                if peer_id == HOST_PEER_ID {
+                    return Err(CollabError::InvalidArgument(
+                        "RelayRecipient::Peer requires peer_id >= 1".to_owned(),
+                    ));
+                }
+                Ok(format!("peer:{peer_id}"))
+            }
+        }
+    }
+}
+
+/// Outbound sealed envelope posted to the relay with an explicit [`RelayDeliveryTarget`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayEnvelopeDelivery {
-    /// Target peer ID (`0` = broadcast to all guests / host, `N` = single peer).
-    pub target_peer_id: u32,
-    /// Encrypted AES-256-GCM envelope.
+    /// Explicit routing target (`Host`, `Peer { peer_id }`, or `Broadcast`).
+    pub target: RelayDeliveryTarget,
+    /// Encrypted and signed envelope.
     pub envelope: SealedCollabEnvelope,
+}
+
+impl RelayEnvelopeDelivery {
+    /// Build a host-only unicast delivery.
+    pub const fn to_host(envelope: SealedCollabEnvelope) -> Self {
+        Self {
+            target: RelayDeliveryTarget::Host,
+            envelope,
+        }
+    }
+
+    /// Build a guest-only unicast delivery (`peer_id >= 1`).
+    pub fn to_peer(peer_id: u32, envelope: SealedCollabEnvelope) -> Result<Self, CollabError> {
+        Ok(Self {
+            target: RelayDeliveryTarget::peer(peer_id)?,
+            envelope,
+        })
+    }
+
+    /// Build a host->guests broadcast delivery.
+    pub const fn broadcast(envelope: SealedCollabEnvelope) -> Self {
+        Self {
+            target: RelayDeliveryTarget::Broadcast,
+            envelope,
+        }
+    }
 }
 
 /// Batch of inbound sealed envelopes polled from the relay.
@@ -92,13 +215,13 @@ pub struct RelayEnvelopeDelivery {
 pub struct RelayPollBatch {
     /// Monotonic cursor to supply on the subsequent poll call.
     pub next_cursor: u64,
-    /// Validated sealed envelopes ready for AEAD verification and anti-replay decryption.
+    /// Validated sealed envelopes ready for signature verification, decryption, and anti-replay.
     pub envelopes: Vec<SealedCollabEnvelope>,
 }
 
 #[derive(Debug, Serialize)]
 struct RelayPostPayload {
-    target_peer_id: u32,
+    target: RelayDeliveryTarget,
     envelope_b64: String,
 }
 
@@ -179,6 +302,7 @@ impl CollabRelayClient {
         room_id: &CollabRoomId,
         delivery: &RelayEnvelopeDelivery,
     ) -> Result<(), CollabError> {
+        delivery.target.validate()?;
         let wire = delivery.envelope.to_wire_bytes()?;
         if wire.len() > MAX_SEALED_ENVELOPE_BYTES {
             return Err(CollabError::FrameTooLarge {
@@ -187,7 +311,7 @@ impl CollabRelayClient {
             });
         }
         let body = serde_json::to_vec(&RelayPostPayload {
-            target_peer_id: delivery.target_peer_id,
+            target: delivery.target,
             envelope_b64: STANDARD.encode(&wire),
         })
         .map_err(|err| CollabError::Protocol(format!("failed to encode relay payload: {err}")))?;
@@ -196,15 +320,19 @@ impl CollabRelayClient {
         ensure_http_success(response.status, "post relay envelope")
     }
 
-    /// Poll up to [`MAX_RELAY_POLL_BATCH`] sealed envelopes from the relay starting after `cursor`.
-    pub async fn poll_envelopes(
+    /// Poll up to [`MAX_RELAY_POLL_BATCH`] sealed envelopes addressed to `recipient` starting
+    /// after `after_cursor`.
+    pub async fn poll_envelopes_for_recipient(
         &self,
         room_id: &CollabRoomId,
+        recipient: RelayRecipient,
         after_cursor: u64,
         max_items: usize,
     ) -> Result<RelayPollBatch, CollabError> {
         let clamped_limit = max_items.clamp(1, MAX_RELAY_POLL_BATCH);
-        let query = format!("after={after_cursor}&limit={clamped_limit}");
+        let recipient_param = recipient.query_value()?;
+        let query =
+            format!("recipient={recipient_param}&after={after_cursor}&limit={clamped_limit}");
         let endpoint = self.room_endpoint(room_id, "frames", Some(&query))?;
         let response = self
             .execute_json_request("GET", endpoint, Vec::new())
@@ -244,6 +372,41 @@ impl CollabRelayClient {
             next_cursor: parsed.next_cursor,
             envelopes,
         })
+    }
+
+    /// Poll inbound host-unicast envelopes from the relay for the authoritative room host.
+    pub async fn poll_envelopes_for_host(
+        &self,
+        room_id: &CollabRoomId,
+        after_cursor: u64,
+        max_items: usize,
+    ) -> Result<RelayPollBatch, CollabError> {
+        self.poll_envelopes_for_recipient(room_id, RelayRecipient::Host, after_cursor, max_items)
+            .await
+    }
+
+    /// Poll inbound broadcast and peer-unicast envelopes from the relay for guest `peer_id`.
+    pub async fn poll_envelopes_for_peer(
+        &self,
+        room_id: &CollabRoomId,
+        peer_id: u32,
+        after_cursor: u64,
+        max_items: usize,
+    ) -> Result<RelayPollBatch, CollabError> {
+        let recipient = RelayRecipient::peer(peer_id)?;
+        self.poll_envelopes_for_recipient(room_id, recipient, after_cursor, max_items)
+            .await
+    }
+
+    /// Convenience alias for polling host-addressed envelopes starting after `after_cursor`.
+    pub async fn poll_envelopes(
+        &self,
+        room_id: &CollabRoomId,
+        after_cursor: u64,
+        max_items: usize,
+    ) -> Result<RelayPollBatch, CollabError> {
+        self.poll_envelopes_for_host(room_id, after_cursor, max_items)
+            .await
     }
 
     fn room_endpoint(

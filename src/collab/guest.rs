@@ -1,11 +1,14 @@
 //! Remote guest client for joining an end-to-end encrypted collaborative session.
 //!
-//! [`CollabGuest`] connects to a room described by a [`CollabLink`], seals outbound guest
-//! frames with [`CollabEnvelopeCipher`], verifies strictly monotonic host sequence numbers
-//! (anti-replay), reassembles chunked initial snapshots while buffering concurrent live frames
-//! within bounded limits (`CS-37`), enforces local [`CollabRole`] restrictions, and optionally
-//! persists replica snapshots atomically to private files via
-//! [`oms_platform_user::private::replace_file`] (`CS-49`).
+//! [`CollabGuest`] connects to a room described by an authenticated v2 [`CollabLink`],
+//! performs ephemeral X25519 + HKDF-SHA256 session agreement with the host, signs every
+//! outbound frame with its ephemeral Ed25519 identity key, targets all outbound deliveries
+//! strictly to [`crate::collab::RelayDeliveryTarget::Host`], verifies the host's Ed25519
+//! signature on every inbound envelope BEFORE decrypting or updating anti-replay state,
+//! tracks epoch-rotated broadcast keys (`Rekey`), reassembles ack-paced chunked snapshots
+//! while buffering concurrent live frames within bounded limits (`CS-37`), enforces local
+//! [`CollabRole`] restrictions, and optionally persists replica snapshots atomically to
+//! private files via [`oms_platform_user::private::replace_file`] (`CS-49`).
 
 use std::{collections::VecDeque, fmt, path::Path};
 
@@ -15,7 +18,14 @@ use serde::Serialize;
 
 use crate::{
     collab::{
-        crypto::{CollabEnvelopeCipher, SealedCollabEnvelope},
+        crypto::{
+            AuthenticatedSealParams, CollabEnvelopeChannel, CollabEnvelopeCipher,
+            SealedCollabEnvelope,
+        },
+        identity::{
+            CollabDhSecret, CollabHandshakeHeader, CollabSigningKey, CollabVerifyingKey,
+            SessionKeyContext, derive_session_keys,
+        },
         link::CollabLink,
         protocol::{
             COLLAB_PROTO, CollabEntry, CollabFrame, CollabRole, CollabSessionState,
@@ -106,7 +116,12 @@ struct ReplicaSnapshotDocument<'a> {
 pub struct CollabGuest {
     link: CollabLink,
     config: CollabGuestConfig,
-    cipher: CollabEnvelopeCipher,
+    host_verifying_key: CollabVerifyingKey,
+    guest_signing_key: CollabSigningKey,
+    g2h_cipher: CollabEnvelopeCipher,
+    h2g_cipher: CollabEnvelopeCipher,
+    broadcast_cipher: Option<CollabEnvelopeCipher>,
+    broadcast_key_epoch: u64,
     effective_role: CollabRole,
     phase: GuestSyncPhase,
     state: Option<CollabSessionState>,
@@ -123,6 +138,7 @@ impl fmt::Debug for CollabGuest {
             .field("link", &self.link)
             .field("local_peer_id", &self.config.local_peer_id)
             .field("effective_role", &self.effective_role)
+            .field("broadcast_key_epoch", &self.broadcast_key_epoch)
             .field("phase", &self.phase)
             .field("entry_count", &self.entries.len())
             .field("held_frames", &self.held_frames.len())
@@ -131,22 +147,57 @@ impl fmt::Debug for CollabGuest {
 }
 
 impl CollabGuest {
-    /// Create a guest bound to `link` and immediately enqueue its encrypted `Hello` handshake.
+    /// Create a guest bound to an authenticated v2 `link` and immediately enqueue its
+    /// X25519-encrypted, Ed25519-signed `Hello` handshake targeted strictly to the host.
     pub fn connect(link: CollabLink, mut config: CollabGuestConfig) -> Result<Self, CollabError> {
         if config.local_peer_id == HOST_PEER_ID {
             return Err(CollabError::InvalidArgument(
                 "guest local_peer_id must be >= 1".to_owned(),
             ));
         }
+        let Some(auth) = link.auth else {
+            return Err(CollabError::InvalidLink(
+                "collab link is missing host identity keys and revocable invite_id".to_owned(),
+            ));
+        };
         config.max_held_frames = config.max_held_frames.clamp(1, MAX_GUEST_HELD_FRAMES);
         config.max_outbound_queue = config.max_outbound_queue.clamp(1, MAX_FRAME_QUEUE_DEPTH);
 
+        let guest_signing_key = CollabSigningKey::generate()?;
+        let guest_verifying_key = guest_signing_key.verifying_key();
+        let guest_dh_secret = CollabDhSecret::generate()?;
+        let guest_dh_public = guest_dh_secret.public_key();
+        let dh_shared = guest_dh_secret.diffie_hellman(&auth.host_dh_public)?;
+        let session_keys = derive_session_keys(
+            &dh_shared,
+            &SessionKeyContext {
+                room_id: &link.room_id,
+                invite_id: auth.invite_id,
+                invite_secret: &link.room_key,
+                peer_id: config.local_peer_id,
+                guest_dh_public: &guest_dh_public,
+                host_dh_public: &auth.host_dh_public,
+                guest_verifying_key: &guest_verifying_key,
+                host_verifying_key: &auth.host_public_key,
+            },
+        )?;
+
+        let handshake = CollabHandshakeHeader {
+            invite_id: auth.invite_id,
+            guest_dh_public,
+            guest_verifying_key,
+        };
+
         let initial_role = link.role();
-        let cipher = CollabEnvelopeCipher::new(link.room_key.clone());
         let mut guest = Self {
             link,
             config,
-            cipher,
+            host_verifying_key: auth.host_public_key,
+            guest_signing_key,
+            g2h_cipher: CollabEnvelopeCipher::new(session_keys.guest_to_host),
+            h2g_cipher: CollabEnvelopeCipher::new(session_keys.host_to_guest),
+            broadcast_cipher: None,
+            broadcast_key_epoch: 0,
             effective_role: initial_role,
             phase: GuestSyncPhase::AwaitingWelcome,
             state: None,
@@ -161,17 +212,25 @@ impl CollabGuest {
             .write_token
             .as_ref()
             .map(|token| WireWriteToken::new(token.to_base64url().to_string()));
-        guest.enqueue_guest_frame(GuestCollabFrame::Hello {
-            proto: COLLAB_PROTO,
-            name: guest.config.display_name.clone(),
-            write_token,
-        })?;
+        guest.enqueue_hello_frame(
+            handshake,
+            GuestCollabFrame::Hello {
+                proto: COLLAB_PROTO,
+                name: guest.config.display_name.clone(),
+                write_token,
+            },
+        )?;
         Ok(guest)
     }
 
     /// Current sync lifecycle phase.
     pub const fn phase(&self) -> GuestSyncPhase {
         self.phase
+    }
+
+    /// Current active broadcast key rotation epoch received from the host (`0` before Welcome).
+    pub const fn broadcast_key_epoch(&self) -> u64 {
+        self.broadcast_key_epoch
     }
 
     /// Effective role granted to this guest (`ViewOnly` or `Control`).
@@ -245,7 +304,8 @@ impl CollabGuest {
         self.enqueue_guest_frame(GuestCollabFrame::UiResponse { response })
     }
 
-    /// Decrypt, authenticate, anti-replay verify, and apply one inbound sealed host envelope.
+    /// Verify the host's Ed25519 signature, authenticate channel/epoch/AAD, enforce strictly
+    /// monotonic anti-replay, decrypt, and apply one inbound sealed host envelope.
     pub fn handle_sealed_host_envelope(
         &mut self,
         envelope: &SealedCollabEnvelope,
@@ -256,7 +316,59 @@ impl CollabGuest {
                 envelope.sender_peer_id
             )));
         }
-        let plaintext = self.cipher.open_ordered(envelope, &self.link.room_id)?;
+
+        // Verify host Ed25519 signature FIRST so no room-key holder can forge host traffic.
+        envelope.verify_sender_signature(&self.link.room_id, &self.host_verifying_key)?;
+
+        let plaintext = match envelope.channel {
+            CollabEnvelopeChannel::HostUnicast => {
+                if envelope.target_peer_id != self.config.local_peer_id {
+                    return Err(CollabError::CryptoFailed(format!(
+                        "host unicast targeted peer {}, not local peer {}",
+                        envelope.target_peer_id, self.config.local_peer_id
+                    )));
+                }
+                if envelope.key_epoch != 0 {
+                    return Err(CollabError::Protocol(
+                        "host unicast envelope must carry key_epoch 0".to_owned(),
+                    ));
+                }
+                self.h2g_cipher.open_verified_ordered(
+                    envelope,
+                    &self.link.room_id,
+                    &self.host_verifying_key,
+                )?
+            }
+            CollabEnvelopeChannel::HostBroadcast => {
+                if envelope.target_peer_id != HOST_PEER_ID {
+                    return Err(CollabError::Protocol(
+                        "host broadcast envelope must carry target_peer_id 0".to_owned(),
+                    ));
+                }
+                let Some(ref mut broadcast_cipher) = self.broadcast_cipher else {
+                    return Err(CollabError::Protocol(
+                        "received host broadcast before Welcome installed broadcast key".to_owned(),
+                    ));
+                };
+                if envelope.key_epoch != self.broadcast_key_epoch {
+                    return Err(CollabError::CryptoFailed(format!(
+                        "host broadcast key epoch {} != active epoch {}",
+                        envelope.key_epoch, self.broadcast_key_epoch
+                    )));
+                }
+                broadcast_cipher.open_verified_ordered(
+                    envelope,
+                    &self.link.room_id,
+                    &self.host_verifying_key,
+                )?
+            }
+            CollabEnvelopeChannel::GuestHello | CollabEnvelopeChannel::GuestUnicast => {
+                return Err(CollabError::Protocol(
+                    "guest rejected guest-channel envelope".to_owned(),
+                ));
+            }
+        };
+
         let frame: CollabFrame = serde_json::from_slice(&plaintext).map_err(|err| {
             CollabError::Protocol(format!("malformed host collab frame JSON: {err}"))
         })?;
@@ -265,10 +377,12 @@ impl CollabGuest {
                 "host sent guest-direction frame".to_owned(),
             ));
         };
+        validate_host_frame_channel(envelope.channel, &host_frame)?;
         self.apply_host_frame(host_frame)
     }
 
-    /// Drain all queued outbound sealed guest envelopes.
+    /// Drain all queued outbound sealed guest envelopes (each addressed strictly to
+    /// [`crate::collab::RelayDeliveryTarget::Host`]).
     pub fn drain_outbound(&mut self) -> Vec<RelayEnvelopeDelivery> {
         self.outbound_queue.drain(..).collect()
     }
@@ -297,7 +411,14 @@ impl CollabGuest {
                 role,
                 state,
                 entry_count,
+                key_epoch,
+                broadcast_key,
             } => {
+                if self.phase != GuestSyncPhase::AwaitingWelcome {
+                    return Err(CollabError::Protocol(
+                        "received unexpected duplicate Welcome frame".to_owned(),
+                    ));
+                }
                 if proto != COLLAB_PROTO {
                     return Err(CollabError::Protocol(format!(
                         "host protocol version {proto} != expected {COLLAB_PROTO}"
@@ -309,11 +430,19 @@ impl CollabGuest {
                         self.config.local_peer_id
                     )));
                 }
+                if key_epoch == 0 {
+                    return Err(CollabError::Protocol(
+                        "host welcome key_epoch must be >= 1".to_owned(),
+                    ));
+                }
                 if usize::try_from(entry_count).unwrap_or(usize::MAX) > MAX_SNAPSHOT_ENTRIES {
                     return Err(CollabError::CapacityExceeded(format!(
                         "host welcome entry_count {entry_count} exceeds cap of {MAX_SNAPSHOT_ENTRIES}"
                     )));
                 }
+                self.broadcast_cipher =
+                    Some(CollabEnvelopeCipher::new(broadcast_key.to_room_key()));
+                self.broadcast_key_epoch = key_epoch;
                 self.effective_role = role;
                 self.state = Some(state);
                 self.pending_entries.clear();
@@ -322,6 +451,33 @@ impl CollabGuest {
                     expected_entries: entry_count,
                     received_chunks: 0,
                 };
+                Ok(Vec::new())
+            }
+            HostCollabFrame::Rekey {
+                key_epoch,
+                broadcast_key,
+            } => {
+                if !matches!(
+                    self.phase,
+                    GuestSyncPhase::SyncingSnapshot { .. } | GuestSyncPhase::Live
+                ) {
+                    return Err(CollabError::Protocol(
+                        "received Rekey outside active room phase".to_owned(),
+                    ));
+                }
+                if key_epoch <= self.broadcast_key_epoch {
+                    return Err(CollabError::Protocol(format!(
+                        "rekey epoch {key_epoch} must exceed current epoch {}",
+                        self.broadcast_key_epoch
+                    )));
+                }
+                if let Some(ref mut cipher) = self.broadcast_cipher {
+                    cipher.rotate_key_preserving_send_seq(broadcast_key.to_room_key());
+                } else {
+                    self.broadcast_cipher =
+                        Some(CollabEnvelopeCipher::new(broadcast_key.to_room_key()));
+                }
+                self.broadcast_key_epoch = key_epoch;
                 Ok(Vec::new())
             }
             HostCollabFrame::SnapshotChunk {
@@ -428,11 +584,11 @@ impl CollabGuest {
                 self.phase = GuestSyncPhase::Closed;
                 Ok(vec![GuestEvent::RoomClosed { reason }])
             }
-            HostCollabFrame::Welcome { .. } | HostCollabFrame::SnapshotChunk { .. } => {
-                Err(CollabError::Protocol(
-                    "unexpected welcome or snapshot-chunk in live frame applier".to_owned(),
-                ))
-            }
+            HostCollabFrame::Welcome { .. }
+            | HostCollabFrame::SnapshotChunk { .. }
+            | HostCollabFrame::Rekey { .. } => Err(CollabError::Protocol(
+                "unexpected welcome, rekey, or snapshot-chunk in live frame applier".to_owned(),
+            )),
         }
     }
 
@@ -450,6 +606,36 @@ impl CollabGuest {
         Ok(())
     }
 
+    fn enqueue_hello_frame(
+        &mut self,
+        handshake: CollabHandshakeHeader,
+        guest_frame: GuestCollabFrame,
+    ) -> Result<(), CollabError> {
+        if self.outbound_queue.len() >= self.config.max_outbound_queue {
+            return Err(CollabError::CapacityExceeded(format!(
+                "guest outbound queue reached cap of {}",
+                self.config.max_outbound_queue
+            )));
+        }
+        let wire_frame = CollabFrame::Guest(guest_frame);
+        let plaintext = serde_json::to_vec(&wire_frame)
+            .map_err(|err| CollabError::Protocol(format!("serialize guest hello failed: {err}")))?;
+        let params = AuthenticatedSealParams {
+            channel: CollabEnvelopeChannel::GuestHello,
+            room_id: &self.link.room_id,
+            key_epoch: 0,
+            sender_peer_id: self.config.local_peer_id,
+            target_peer_id: HOST_PEER_ID,
+            handshake: Some(handshake),
+        };
+        let envelope =
+            self.g2h_cipher
+                .seal_signed_next(&params, &self.guest_signing_key, &plaintext)?;
+        self.outbound_queue
+            .push_back(RelayEnvelopeDelivery::to_host(envelope));
+        Ok(())
+    }
+
     fn enqueue_guest_frame(&mut self, guest_frame: GuestCollabFrame) -> Result<(), CollabError> {
         if self.outbound_queue.len() >= self.config.max_outbound_queue {
             return Err(CollabError::CapacityExceeded(format!(
@@ -460,13 +646,48 @@ impl CollabGuest {
         let wire_frame = CollabFrame::Guest(guest_frame);
         let plaintext = serde_json::to_vec(&wire_frame)
             .map_err(|err| CollabError::Protocol(format!("serialize guest frame failed: {err}")))?;
-        let envelope =
-            self.cipher
-                .seal_next(&self.link.room_id, self.config.local_peer_id, &plaintext)?;
-        self.outbound_queue.push_back(RelayEnvelopeDelivery {
+        let params = AuthenticatedSealParams {
+            channel: CollabEnvelopeChannel::GuestUnicast,
+            room_id: &self.link.room_id,
+            key_epoch: 0,
+            sender_peer_id: self.config.local_peer_id,
             target_peer_id: HOST_PEER_ID,
-            envelope,
-        });
+            handshake: None,
+        };
+        let envelope =
+            self.g2h_cipher
+                .seal_signed_next(&params, &self.guest_signing_key, &plaintext)?;
+        self.outbound_queue
+            .push_back(RelayEnvelopeDelivery::to_host(envelope));
         Ok(())
+    }
+}
+
+fn validate_host_frame_channel(
+    channel: CollabEnvelopeChannel,
+    frame: &HostCollabFrame,
+) -> Result<(), CollabError> {
+    match (channel, frame) {
+        (
+            CollabEnvelopeChannel::HostUnicast,
+            HostCollabFrame::Welcome { .. }
+            | HostCollabFrame::SnapshotChunk { .. }
+            | HostCollabFrame::Rekey { .. }
+            | HostCollabFrame::Error { .. }
+            | HostCollabFrame::Bye { .. },
+        )
+        | (
+            CollabEnvelopeChannel::HostBroadcast,
+            HostCollabFrame::Entry { .. }
+            | HostCollabFrame::Event { .. }
+            | HostCollabFrame::State { .. }
+            | HostCollabFrame::UiRequest { .. }
+            | HostCollabFrame::UiRequestEnd { .. }
+            | HostCollabFrame::Notice { .. }
+            | HostCollabFrame::Bye { .. },
+        ) => Ok(()),
+        _ => Err(CollabError::Protocol(format!(
+            "host frame is not permitted on channel {channel:?}"
+        ))),
     }
 }

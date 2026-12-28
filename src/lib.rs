@@ -2,11 +2,14 @@
 //! encrypted session sharing for OMS.
 //!
 //! # Subsystems
-//! - [`collab`] (feature `collab`, enabled by default): End-to-end AES-256-GCM collaborative
-//!   rooms with per-message random nonces, canonical AAD binding `(room_id, seq, sender_peer_id)`,
+//! - [`collab`] (feature `collab`, enabled by default): End-to-end AES-256-GCM + Ed25519 +
+//!   X25519/HKDF collaborative rooms with per-message random nonces, canonical channel/epoch AAD
+//!   binding, authenticated sender identities, individually revocable invite credentials with
+//!   broadcast key rotation, per-peer bounded queues with ack-paced snapshot streaming,
 //!   monotonic anti-replay tracking, explicit host-only approval isolation (`RFC-0001 R16`),
 //!   confined and redacted JSONL [`collab::TranscriptPager`], DNS-pinned brokered
-//!   [`collab::CollabRelayClient`], and pure-Rust ISO/IEC 18004 [`collab::render_qr_unicode`].
+//!   [`collab::CollabRelayClient`] with host-unicast/broadcast separation, and pure-Rust
+//!   ISO/IEC 18004 [`collab::render_qr_unicode`].
 //! - [`share`] (feature `share`, enabled by default): Zero-knowledge encrypted session sharing
 //!   (`1 MiB` relay and `5 MiB` secret Gist budgets) with mandatory pre-encryption
 //!   `oms-redaction-kernel` scrubbing, deterministic trimming, `[12B IV][AES-256-GCM(gzip)]`
@@ -29,15 +32,20 @@ pub mod ssrf;
 
 #[cfg(feature = "collab")]
 pub use collab::{
-    COLLAB_ENTRY_OMITTED_TYPE, COLLAB_PROTO, CollabEntry, CollabEnvelopeAad, CollabEnvelopeCipher,
-    CollabFrame, CollabGuest, CollabGuestConfig, CollabHost, CollabHostConfig, CollabLink,
-    CollabParticipant, CollabRelayClient, CollabRelayConfig, CollabRole, CollabRoomId,
-    CollabRoomKey, CollabSessionState, CollabWriteToken, GuestCollabFrame, GuestEvent,
-    GuestSyncPhase, HostApprovalBoundary, HostCollabFrame, HostGuestAction,
-    MAX_SEALED_ENVELOPE_BYTES, QrInk, QrLevel, QrSymbol, RelayEnvelopeDelivery, RelayPollBatch,
-    SealedCollabEnvelope, TranscriptCursor, TranscriptPage, TranscriptPageLimits, TranscriptPager,
-    encode_qr, format_collab_link, format_collab_web_link, parse_collab_link, render_qr_unicode,
-    render_qr_unicode_with_options, shrink_replicated_entry,
+    AuthenticatedSealParams, COLLAB_ENTRY_OMITTED_TYPE, COLLAB_PROTO, CollabDhPublicKey,
+    CollabDhSecret, CollabEntry, CollabEnvelopeAad, CollabEnvelopeChannel, CollabEnvelopeCipher,
+    CollabFrame, CollabGuest, CollabGuestConfig, CollabHandshakeHeader, CollabHost,
+    CollabHostConfig, CollabInviteId, CollabLink, CollabLinkAuth, CollabParticipant,
+    CollabRelayClient, CollabRelayConfig, CollabRole, CollabRoomId, CollabRoomKey,
+    CollabSessionKeys, CollabSessionState, CollabSigningKey, CollabVerifyingKey, CollabWriteToken,
+    DEFAULT_SNAPSHOT_ACK_WINDOW, GuestCollabFrame, GuestEvent, GuestSyncPhase, HOST_PEER_ID,
+    HostApprovalBoundary, HostCollabFrame, HostGuestAction, MAX_SEALED_ENVELOPE_BYTES, QrInk,
+    QrLevel, QrSymbol, RelayDeliveryTarget, RelayEnvelopeDelivery, RelayPollBatch, RelayRecipient,
+    SealedCollabEnvelope, SessionKeyContext, TranscriptCursor, TranscriptPage,
+    TranscriptPageLimits, TranscriptPager, WireBroadcastKey, derive_session_keys, encode_qr,
+    format_authenticated_collab_link, format_authenticated_collab_web_link, format_collab_link,
+    format_collab_web_link, parse_collab_link, render_qr_unicode, render_qr_unicode_with_options,
+    shrink_replicated_entry,
 };
 pub use error::{
     CollabError, MAX_ERROR_DIAGNOSTIC_BYTES, SCRUBBED_PLACEHOLDER, SsrfViolationKind,
