@@ -138,6 +138,9 @@ pub struct CollabHost {
     revoked_peers: BTreeSet<u32>,
     revoked_guest_keys: BTreeSet<[u8; VERIFYING_KEY_BYTES]>,
     broadcast_queue: VecDeque<QueuedBroadcast>,
+    /// Coalesced `O(1)` slot guaranteeing authoritative post-revocation `State` delivery even
+    /// when `broadcast_queue` is full of non-`State` frames (`CS-37`).
+    pending_revocation_state: Option<QueuedBroadcast>,
     next_enqueue_order: u64,
     is_streaming: bool,
     active_run_id: Option<RunId>,
@@ -156,7 +159,7 @@ impl fmt::Debug for CollabHost {
             .field("session_id", &self.config.session_id)
             .field("participant_count", &self.participants.len())
             .field("issued_invite_count", &self.issued_invites.len())
-            .field("queued_broadcast", &self.broadcast_queue.len())
+            .field("queued_broadcast", &self.queued_broadcast_len())
             .field("closed", &self.closed)
             .finish_non_exhaustive()
     }
@@ -221,6 +224,7 @@ impl CollabHost {
             revoked_peers: BTreeSet::new(),
             revoked_guest_keys: BTreeSet::new(),
             broadcast_queue: VecDeque::new(),
+            pending_revocation_state: None,
             next_enqueue_order: 1,
             is_streaming: false,
             active_run_id: None,
@@ -490,6 +494,9 @@ impl CollabHost {
             .drain(..)
             .map(|item| item.queued)
             .collect();
+        if let Some(pending_state) = self.pending_revocation_state.take() {
+            combined.push(pending_state.queued);
+        }
         for session in self.peer_sessions.values_mut() {
             combined.extend(session.drain_queued());
         }
@@ -497,12 +504,36 @@ impl CollabHost {
         combined.into_iter().map(|item| item.delivery).collect()
     }
 
-    /// Drain only queued broadcast envelopes without disturbing per-peer unicast queues.
+    /// Drain queued broadcast envelopes that are causally safe to release without overtaking any
+    /// undrained per-peer `Rekey` frames.
+    ///
+    /// While any active peer still has an undrained `Rekey` envelope, broadcasts sealed at or
+    /// after that rotation barrier remain buffered until every required peer `Rekey` has been
+    /// drained via [`Self::drain_peer_outbound`] or [`Self::drain_outbound`].
     pub fn drain_broadcast_outbound(&mut self) -> Vec<RelayEnvelopeDelivery> {
-        self.broadcast_queue
-            .drain(..)
-            .map(|item| item.queued.delivery)
-            .collect()
+        let rekey_barrier = self.earliest_pending_rekey_order();
+        let mut ready: Vec<QueuedDelivery> = Vec::new();
+        let mut held: VecDeque<QueuedBroadcast> = VecDeque::new();
+
+        while let Some(item) = self.broadcast_queue.pop_front() {
+            if rekey_barrier.is_none_or(|barrier| item.queued.enqueue_order < barrier) {
+                ready.push(item.queued);
+            } else {
+                held.push_back(item);
+            }
+        }
+        self.broadcast_queue = held;
+
+        if let Some(pending_state) = self.pending_revocation_state.take() {
+            if rekey_barrier.is_none_or(|barrier| pending_state.queued.enqueue_order < barrier) {
+                ready.push(pending_state.queued);
+            } else {
+                self.pending_revocation_state = Some(pending_state);
+            }
+        }
+
+        ready.sort_by_key(|item| item.enqueue_order);
+        ready.into_iter().map(|item| item.delivery).collect()
     }
 
     /// Drain only queued unicast envelopes for a specific peer (`peer_id >= 1`).
@@ -522,12 +553,15 @@ impl CollabHost {
         let peer_total = self.peer_sessions.values().fold(0_usize, |acc, session| {
             acc.saturating_add(session.queued_len())
         });
-        self.broadcast_queue.len().saturating_add(peer_total)
+        self.queued_broadcast_len().saturating_add(peer_total)
     }
 
-    /// Current number of queued room-wide broadcast envelopes.
+    /// Current number of queued room-wide broadcast envelopes (including any coalesced
+    /// post-revocation `State` snapshot).
     pub fn queued_broadcast_len(&self) -> usize {
-        self.broadcast_queue.len()
+        self.broadcast_queue
+            .len()
+            .saturating_add(usize::from(self.pending_revocation_state.is_some()))
     }
 
     /// Current number of queued unicast envelopes waiting for `peer_id`.
@@ -673,43 +707,50 @@ impl CollabHost {
             });
         }
 
-        // 3. Append the authoritative post-revocation `State` snapshot under `new_epoch` when
-        //    broadcast queue capacity permits.
-        if next_broadcast_queue.len() < self.config.max_outbound_queue {
-            let queued_messages = u32::try_from(
-                next_broadcast_queue
-                    .len()
-                    .saturating_add(staged_peer_queued_total),
-            )
-            .unwrap_or(u32::MAX);
-            let state = CollabSessionState {
-                session_id: self.config.session_id,
-                branch_id: self.config.branch_id,
-                is_streaming: self.is_streaming,
-                queued_messages,
-                model: self.model.clone(),
-                active_run_id: self.active_run_id,
-                participants: self.participants(),
+        // 3. Always stage the authoritative post-revocation `State` snapshot under `new_epoch`:
+        //    store it in `next_broadcast_queue` when capacity permits, or hold it in the
+        //    dedicated `O(1)` coalesced `pending_revocation_state` slot when the queue is full of
+        //    non-`State` frames so roster removal is never silently dropped.
+        let queued_messages = u32::try_from(
+            next_broadcast_queue
+                .len()
+                .saturating_add(staged_peer_queued_total),
+        )
+        .unwrap_or(u32::MAX);
+        let state = CollabSessionState {
+            session_id: self.config.session_id,
+            branch_id: self.config.branch_id,
+            is_streaming: self.is_streaming,
+            queued_messages,
+            model: self.model.clone(),
+            active_run_id: self.active_run_id,
+            participants: self.participants(),
+        };
+        let redacted_plaintext =
+            self.serialize_and_redact_broadcast(HostCollabFrame::State { state })?;
+        let order = allocate_staged_order(&mut next_order)?;
+        let envelope = seal_broadcast_plaintext(
+            &self.room_id,
+            &self.host_signing_key,
+            &mut next_broadcast_cipher,
+            new_epoch,
+            &redacted_plaintext,
+        )?;
+        let state_broadcast = QueuedBroadcast {
+            is_state_frame: true,
+            redacted_plaintext,
+            queued: QueuedDelivery {
+                enqueue_order: order,
+                delivery: RelayEnvelopeDelivery::broadcast(envelope),
+            },
+        };
+        let next_pending_revocation_state =
+            if next_broadcast_queue.len() < self.config.max_outbound_queue {
+                next_broadcast_queue.push_back(state_broadcast);
+                None
+            } else {
+                Some(state_broadcast)
             };
-            let redacted_plaintext =
-                self.serialize_and_redact_broadcast(HostCollabFrame::State { state })?;
-            let order = allocate_staged_order(&mut next_order)?;
-            let envelope = seal_broadcast_plaintext(
-                &self.room_id,
-                &self.host_signing_key,
-                &mut next_broadcast_cipher,
-                new_epoch,
-                &redacted_plaintext,
-            )?;
-            next_broadcast_queue.push_back(QueuedBroadcast {
-                is_state_frame: true,
-                redacted_plaintext,
-                queued: QueuedDelivery {
-                    enqueue_order: order,
-                    delivery: RelayEnvelopeDelivery::broadcast(envelope),
-                },
-            });
-        }
 
         // 4. Atomic commit: every fallible step succeeded; apply key, epoch, queues, and
         //    coalesced per-peer `Rekey` frames in one infallible pass.
@@ -718,6 +759,7 @@ impl CollabHost {
         self.broadcast_cipher = next_broadcast_cipher;
         self.next_enqueue_order = next_order;
         self.broadcast_queue = next_broadcast_queue;
+        self.pending_revocation_state = next_pending_revocation_state;
         let max_queue = self.config.max_outbound_queue;
         for (peer_id, next_h2g_cipher, rekey_queued) in staged_rekeys {
             if let Some(session) = self.peer_sessions.get_mut(&peer_id) {
@@ -726,6 +768,13 @@ impl CollabHost {
             }
         }
         Ok(())
+    }
+
+    fn earliest_pending_rekey_order(&self) -> Option<u64> {
+        self.peer_sessions
+            .values()
+            .filter_map(PeerSession::earliest_pending_rekey_order)
+            .min()
     }
 
     fn enqueue_broadcast_frame(&mut self, host_frame: HostCollabFrame) -> Result<(), CollabError> {

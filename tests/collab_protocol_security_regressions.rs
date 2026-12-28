@@ -32,7 +32,7 @@ use oms_collab::{
     format_collab_link, parse_collab_link,
 };
 use oms_contracts::{
-    ApprovalDecision, ApprovalRequest, BranchId, EngineCommand, HttpBrokerRequest,
+    ApprovalDecision, ApprovalRequest, BranchId, EngineCommand, EngineEvent, HttpBrokerRequest,
     HttpBrokerResponse, RedirectPolicy, SessionId,
 };
 use oms_sdk::{FixedClock, HttpCredentialBroker, SdkError, TrustedApprovalChannel};
@@ -1665,19 +1665,21 @@ fn full_queue_consecutive_removals_coalesce_rekeys_and_reseal_broadcasts_atomica
     assert_eq!(host_b.queued_broadcast_len(), 2);
 
     // Three consecutive removals: peer 2's queue fills on removal 1 and coalesces on removals 2 & 3;
-    // both non-State entries survive re-sealed under epoch 4.
+    // both non-State entries survive re-sealed under epoch 4 AND the authoritative post-removal
+    // State snapshot is preserved in the O(1) coalesced revocation-state slot.
     assert!(host_b.remove_guest(3).unwrap());
     assert!(host_b.remove_guest(4).unwrap());
     assert!(host_b.remove_guest(5).unwrap());
     assert_eq!(host_b.broadcast_key_epoch(), 4);
     assert_eq!(host_b.queued_peer_outbound_len(2), 2);
-    assert_eq!(host_b.queued_broadcast_len(), 2);
+    assert_eq!(host_b.queued_broadcast_len(), 3);
 
-    // Separate peer-then-broadcast drain succeeds cleanly with zero epoch mismatch.
+    // Separate peer-then-broadcast drain succeeds cleanly with zero epoch mismatch and delivers
+    // both preserved entries plus the authoritative post-removal State snapshot.
     let peer2_unicasts = host_b.drain_peer_outbound(2);
     let final_bcasts = host_b.drain_broadcast_outbound();
     assert_eq!(peer2_unicasts.len(), 2);
-    assert_eq!(final_bcasts.len(), 2);
+    assert_eq!(final_bcasts.len(), 3);
     for msg in &peer2_unicasts {
         syncing_peer
             .handle_sealed_host_envelope(&msg.envelope)
@@ -1697,7 +1699,8 @@ fn full_queue_consecutive_removals_coalesce_rekeys_and_reseal_broadcasts_atomica
         }
     }
 
-    // Finish peer 2's snapshot sync and verify both preserved non-State entries replay in order.
+    // Finish peer 2's snapshot sync and verify both preserved non-State entries AND the
+    // authoritative post-removal State snapshot replay in order.
     let mut rounds_b = 0_usize;
     while syncing_peer.phase() != GuestSyncPhase::Live {
         rounds_b += 1;
@@ -1716,4 +1719,481 @@ fn full_queue_consecutive_removals_coalesce_rekeys_and_reseal_broadcasts_atomica
     assert_eq!(syncing_peer.entries().len(), snap_b_entries + 2);
     assert_eq!(syncing_peer.entries()[snap_b_entries].id, "cap-entry-1");
     assert_eq!(syncing_peer.entries()[snap_b_entries + 1].id, "cap-entry-2");
+    let syncing_roster: Vec<u32> = syncing_peer
+        .state()
+        .unwrap()
+        .participants
+        .iter()
+        .map(|participant| participant.peer_id)
+        .collect();
+    assert_eq!(syncing_roster, vec![HOST_PEER_ID, 2]);
+}
+
+#[test]
+fn full_non_state_broadcast_queue_guarantees_post_removal_state_delivery_without_dropping_entries()
+{
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let mut config = CollabHostConfig::new(
+        SessionId::new(305),
+        BranchId::new(1),
+        "host-guaranteed-state",
+        "wss://relay.example.test",
+        CollabRole::Control,
+    );
+    config.max_outbound_queue = 2;
+    let mut host = CollabHost::start_with_clock(
+        config,
+        PayloadRedactor::new(),
+        Arc::new(ApprovingChannel),
+        clock,
+    )
+    .unwrap();
+
+    // Admit surviving Live guest (peer 2) and two guests that will be removed (peers 3 and 4).
+    let mut survivor = CollabGuest::connect(
+        host.invite_link(CollabRole::Control).unwrap(),
+        CollabGuestConfig::new(2, "survivor").unwrap(),
+    )
+    .unwrap();
+    let mut removed_one = CollabGuest::connect(
+        host.invite_link(CollabRole::ViewOnly).unwrap(),
+        CollabGuestConfig::new(3, "removed-one").unwrap(),
+    )
+    .unwrap();
+    let mut removed_two = CollabGuest::connect(
+        host.invite_link(CollabRole::Control).unwrap(),
+        CollabGuestConfig::new(4, "removed-two").unwrap(),
+    )
+    .unwrap();
+
+    for (peer_id, guest) in [
+        (2_u32, &mut survivor),
+        (3_u32, &mut removed_one),
+        (4_u32, &mut removed_two),
+    ] {
+        for msg in guest.drain_outbound() {
+            host.handle_sealed_guest_envelope(&msg.envelope, &[])
+                .unwrap();
+        }
+        for msg in host.drain_peer_outbound(peer_id) {
+            guest.handle_sealed_host_envelope(&msg.envelope).unwrap();
+        }
+        for ack in guest.drain_outbound() {
+            host.handle_sealed_guest_envelope(&ack.envelope, &[])
+                .unwrap();
+        }
+        assert_eq!(guest.phase(), GuestSyncPhase::Live);
+        assert_eq!(guest.broadcast_key_epoch(), 1);
+    }
+
+    // Broadcast an initial State so survivor starts with the full 4-participant roster [0, 2, 3, 4].
+    host.update_streaming_state(false, None, Some("baseline-model".to_owned()))
+        .unwrap();
+    for delivery in host.drain_outbound() {
+        survivor
+            .handle_sealed_host_envelope(&delivery.envelope)
+            .unwrap();
+    }
+    let initial_roster: Vec<u32> = survivor
+        .state()
+        .unwrap()
+        .participants
+        .iter()
+        .map(|participant| participant.peer_id)
+        .collect();
+    assert_eq!(initial_roster, vec![HOST_PEER_ID, 2, 3, 4]);
+
+    // Fill broadcast_queue completely to cap=2 with non-State frames (Entry + Event) and confirm
+    // additional regular broadcasts hit CapacityExceeded backpressure.
+    host.broadcast_entry(&sample_entry("full-entry-1", "preserved transcript entry"))
+        .unwrap();
+    host.broadcast_event(&EngineEvent::Warning {
+        code: "queue_full".to_owned(),
+        message: "preserved engine warning".to_owned(),
+    })
+    .unwrap();
+    assert_eq!(host.queued_broadcast_len(), 2);
+    assert!(matches!(
+        host.broadcast_entry(&sample_entry("overflow-entry", "must fail closed")),
+        Err(CollabError::CapacityExceeded(_))
+    ));
+
+    // Remove peer 3 (epoch 1 -> 2), then peer 4 (epoch 2 -> 3) WITHOUT draining in between.
+    // Both non-State broadcasts must be re-sealed AND the authoritative post-removal State must
+    // be coalesced in O(1) extra space (len == 3, not dropped to 2 and not growing unboundedly).
+    assert!(host.remove_guest(3).unwrap());
+    assert_eq!(host.broadcast_key_epoch(), 2);
+    assert_eq!(host.queued_broadcast_len(), 3);
+    assert_eq!(host.queued_outbound_len(), 5); // 3 broadcasts + 2 peer Rekeys (peers 2 and 4)
+
+    assert!(host.remove_guest(4).unwrap());
+    assert_eq!(host.broadcast_key_epoch(), 3);
+    assert_eq!(host.queued_broadcast_len(), 3);
+    assert_eq!(host.queued_outbound_len(), 4); // 3 broadcasts + 1 peer Rekey (peer 2)
+    assert!(matches!(
+        host.broadcast_entry(&sample_entry("still-full", "backpressure stays active")),
+        Err(CollabError::CapacityExceeded(_))
+    ));
+
+    // Unified drain emits peer 2's Rekey(epoch=3) strictly before all 3 epoch-3 broadcasts:
+    // Entry("full-entry-1"), Event(Warning), and authoritative State(participants=[0, 2]).
+    let drained = host.drain_outbound();
+    assert_eq!(drained.len(), 4);
+    assert_eq!(drained[0].target, RelayDeliveryTarget::Peer { peer_id: 2 });
+    for broadcast in &drained[1..] {
+        assert_eq!(broadcast.target, RelayDeliveryTarget::Broadcast);
+        assert_eq!(broadcast.envelope.key_epoch, 3);
+        assert!(matches!(
+            removed_one.handle_sealed_host_envelope(&broadcast.envelope),
+            Err(CollabError::CryptoFailed(_))
+        ));
+        assert!(matches!(
+            removed_two.handle_sealed_host_envelope(&broadcast.envelope),
+            Err(CollabError::CryptoFailed(_))
+        ));
+    }
+
+    let mut observed_events = Vec::new();
+    for delivery in &drained {
+        observed_events.extend(
+            survivor
+                .handle_sealed_host_envelope(&delivery.envelope)
+                .unwrap(),
+        );
+    }
+    assert_eq!(survivor.broadcast_key_epoch(), 3);
+    assert_eq!(observed_events.len(), 3);
+    assert!(matches!(
+        &observed_events[0],
+        GuestEvent::EntryAppended(entry) if entry.id == "full-entry-1"
+    ));
+    assert!(matches!(
+        &observed_events[1],
+        GuestEvent::EngineEvent(EngineEvent::Warning { code, .. }) if code == "queue_full"
+    ));
+    assert!(matches!(
+        &observed_events[2],
+        GuestEvent::StateUpdated(state)
+            if state
+                .participants
+                .iter()
+                .map(|participant| participant.peer_id)
+                .collect::<Vec<u32>>()
+                == vec![HOST_PEER_ID, 2]
+    ));
+    let final_roster: Vec<u32> = survivor
+        .state()
+        .unwrap()
+        .participants
+        .iter()
+        .map(|participant| participant.peer_id)
+        .collect();
+    assert_eq!(final_roster, vec![HOST_PEER_ID, 2]);
+    assert_eq!(host.queued_broadcast_len(), 0);
+    assert_eq!(host.queued_outbound_len(), 0);
+
+    // Graceful stop while a full non-State queue also holds a coalesced post-revocation State
+    // still preserves monotonic broadcast sequence order (State arrives before Bye).
+    let mut peer_five = CollabGuest::connect(
+        host.invite_link(CollabRole::ViewOnly).unwrap(),
+        CollabGuestConfig::new(5, "ephemeral").unwrap(),
+    )
+    .unwrap();
+    for msg in peer_five.drain_outbound() {
+        host.handle_sealed_guest_envelope(&msg.envelope, &[])
+            .unwrap();
+    }
+    for msg in host.drain_peer_outbound(5) {
+        peer_five
+            .handle_sealed_host_envelope(&msg.envelope)
+            .unwrap();
+    }
+    host.broadcast_entry(&sample_entry("pre-stop-1", "first before stop"))
+        .unwrap();
+    host.broadcast_entry(&sample_entry("pre-stop-2", "second before stop"))
+        .unwrap();
+    assert!(host.remove_guest(5).unwrap());
+    assert_eq!(host.queued_broadcast_len(), 3);
+    host.stop("host shutdown").unwrap();
+    let stop_stream = host.drain_outbound();
+    assert_eq!(stop_stream.len(), 4); // Rekey(2), pre-stop-2, State, Bye
+    let mut stop_events = Vec::new();
+    for delivery in &stop_stream {
+        stop_events.extend(
+            survivor
+                .handle_sealed_host_envelope(&delivery.envelope)
+                .unwrap(),
+        );
+    }
+    assert_eq!(survivor.phase(), GuestSyncPhase::Closed);
+    assert!(matches!(
+        &stop_events[0],
+        GuestEvent::EntryAppended(entry) if entry.id == "pre-stop-2"
+    ));
+    assert!(matches!(
+        &stop_events[1],
+        GuestEvent::StateUpdated(state)
+            if state
+                .participants
+                .iter()
+                .map(|participant| participant.peer_id)
+                .collect::<Vec<u32>>()
+                == vec![HOST_PEER_ID, 2]
+    ));
+    assert!(matches!(
+        &stop_events[2],
+        GuestEvent::RoomClosed { reason } if reason == "host shutdown"
+    ));
+}
+
+#[test]
+fn broadcast_first_split_drain_holds_new_epoch_broadcasts_until_all_peer_rekeys_drain() {
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let mut config = CollabHostConfig::new(
+        SessionId::new(306),
+        BranchId::new(1),
+        "host-split-drain-barrier",
+        "wss://relay.example.test",
+        CollabRole::Control,
+    );
+    config.max_outbound_queue = 2;
+    let mut host = CollabHost::start_with_clock(
+        config,
+        PayloadRedactor::new(),
+        Arc::new(ApprovingChannel),
+        clock,
+    )
+    .unwrap();
+
+    // Admit Live survivor (peer 2) and two guests to remove (peers 3 and 4).
+    let mut live_peer = CollabGuest::connect(
+        host.invite_link(CollabRole::Control).unwrap(),
+        CollabGuestConfig::new(2, "live-survivor").unwrap(),
+    )
+    .unwrap();
+    let mut removed_peer_a = CollabGuest::connect(
+        host.invite_link(CollabRole::ViewOnly).unwrap(),
+        CollabGuestConfig::new(3, "removed-a").unwrap(),
+    )
+    .unwrap();
+    let mut removed_peer_b = CollabGuest::connect(
+        host.invite_link(CollabRole::ViewOnly).unwrap(),
+        CollabGuestConfig::new(4, "removed-b").unwrap(),
+    )
+    .unwrap();
+
+    for (peer_id, guest) in [
+        (2_u32, &mut live_peer),
+        (3_u32, &mut removed_peer_a),
+        (4_u32, &mut removed_peer_b),
+    ] {
+        for msg in guest.drain_outbound() {
+            host.handle_sealed_guest_envelope(&msg.envelope, &[])
+                .unwrap();
+        }
+        for msg in host.drain_peer_outbound(peer_id) {
+            guest.handle_sealed_host_envelope(&msg.envelope).unwrap();
+        }
+        for ack in guest.drain_outbound() {
+            host.handle_sealed_guest_envelope(&ack.envelope, &[])
+                .unwrap();
+        }
+        assert_eq!(guest.phase(), GuestSyncPhase::Live);
+        assert_eq!(guest.broadcast_key_epoch(), 1);
+    }
+
+    // Admit a second surviving guest (peer 5) with a 3-chunk snapshot so its per-peer
+    // outbound_queue is completely full (Welcome + Chunk 0 == cap 2) and its Rekey lands in
+    // the overflow `pending_rekey` slot.
+    let snap_entries = 3 * oms_collab::collab::SNAPSHOT_CHUNK_MAX_ENTRIES;
+    let multi_chunk_snap: Vec<CollabEntry> = (0..snap_entries)
+        .map(|idx| sample_entry(&format!("sd-{idx}"), "m"))
+        .collect();
+    let mut full_queue_peer = CollabGuest::connect(
+        host.invite_link(CollabRole::ViewOnly).unwrap(),
+        CollabGuestConfig::new(5, "syncing-survivor").unwrap(),
+    )
+    .unwrap();
+    for msg in full_queue_peer.drain_outbound() {
+        host.handle_sealed_guest_envelope(&msg.envelope, &multi_chunk_snap)
+            .unwrap();
+    }
+    assert_eq!(host.queued_peer_outbound_len(5), 2);
+
+    // Fill broadcast_queue to cap=2 with non-State entries at epoch 1 so removal also exercises
+    // the coalesced `pending_revocation_state` slot behind the Rekey barrier.
+    host.broadcast_entry(&sample_entry("gated-1", "first gated entry"))
+        .unwrap();
+    host.broadcast_entry(&sample_entry("gated-2", "second gated entry"))
+        .unwrap();
+    assert_eq!(host.queued_broadcast_len(), 2);
+
+    // 1. Remove peer 3 (epoch 1 -> 2): peers 2, 4, and 5 all have pending Rekey(epoch=2).
+    assert!(host.remove_guest(3).unwrap());
+    assert_eq!(host.broadcast_key_epoch(), 2);
+    assert_eq!(host.queued_broadcast_len(), 3);
+
+    // Broadcast-first split drain BEFORE draining ANY peer MUST release ZERO epoch-2 broadcasts
+    // and MUST keep all 3 broadcasts safely buffered.
+    assert!(
+        host.drain_broadcast_outbound().is_empty(),
+        "drain_broadcast_outbound must hold new-epoch broadcasts while any peer Rekey is undrained"
+    );
+    assert_eq!(host.queued_broadcast_len(), 3);
+
+    // 2. Drain ONLY peer 2's unicasts (upgrading peer 2 to epoch 2); peers 4 and 5 STILL have
+    //    undrained Rekeys (peer 4 in outbound_queue, peer 5 in overflow pending_rekey).
+    let peer2_epoch2 = host.drain_peer_outbound(2);
+    assert_eq!(peer2_epoch2.len(), 1);
+    live_peer
+        .handle_sealed_host_envelope(&peer2_epoch2[0].envelope)
+        .unwrap();
+    assert_eq!(live_peer.broadcast_key_epoch(), 2);
+
+    // Broadcast-first split drain MUST STILL return empty while peer 4 or peer 5 has pending Rekey!
+    assert!(
+        host.drain_broadcast_outbound().is_empty(),
+        "drain_broadcast_outbound must remain gated until every active peer drains its Rekey"
+    );
+    assert_eq!(host.queued_broadcast_len(), 3);
+
+    // 3. Consecutive removal of peer 4 (epoch 2 -> 3) while broadcasts are gated:
+    //    peer 2 gets Rekey(epoch=3) in outbound_queue; peer 5's overflow pending_rekey coalesces
+    //    to Rekey(epoch=3); all 3 broadcasts re-seal under epoch 3.
+    assert!(host.remove_guest(4).unwrap());
+    assert_eq!(host.broadcast_key_epoch(), 3);
+    assert_eq!(host.queued_broadcast_len(), 3);
+    assert_eq!(host.drain_broadcast_outbound().len(), 0);
+
+    // Drain peer 2's Rekey(epoch=3) -> peer 5 STILL has overflow pending_rekey, so broadcasts stay gated!
+    let peer2_epoch3 = host.drain_peer_outbound(2);
+    assert_eq!(peer2_epoch3.len(), 1);
+    live_peer
+        .handle_sealed_host_envelope(&peer2_epoch3[0].envelope)
+        .unwrap();
+    assert_eq!(live_peer.broadcast_key_epoch(), 3);
+    assert!(
+        host.drain_broadcast_outbound().is_empty(),
+        "overflow pending_rekey on peer 5 must gate drain_broadcast_outbound"
+    );
+
+    // 4. Drain peer 5's unicasts (Welcome + Chunk 0 + coalesced Rekey(epoch=3)) and apply them.
+    let peer5_unicasts = host.drain_peer_outbound(5);
+    assert_eq!(peer5_unicasts.len(), 3);
+    for msg in &peer5_unicasts {
+        full_queue_peer
+            .handle_sealed_host_envelope(&msg.envelope)
+            .unwrap();
+    }
+    assert_eq!(full_queue_peer.broadcast_key_epoch(), 3);
+
+    // 5. Now ZERO active peers have pending Rekeys -> drain_broadcast_outbound releases ALL 3
+    //    epoch-3 broadcasts (gated-1, gated-2, authoritative post-removal State) in exact order!
+    let released = host.drain_broadcast_outbound();
+    assert_eq!(released.len(), 3);
+    assert_eq!(host.queued_broadcast_len(), 0);
+    for delivery in &released {
+        assert_eq!(delivery.target, RelayDeliveryTarget::Broadcast);
+        assert_eq!(delivery.envelope.key_epoch, 3);
+        live_peer
+            .handle_sealed_host_envelope(&delivery.envelope)
+            .unwrap();
+        full_queue_peer
+            .handle_sealed_host_envelope(&delivery.envelope)
+            .unwrap();
+        assert!(matches!(
+            removed_peer_a.handle_sealed_host_envelope(&delivery.envelope),
+            Err(CollabError::CryptoFailed(_))
+        ));
+        assert!(matches!(
+            removed_peer_b.handle_sealed_host_envelope(&delivery.envelope),
+            Err(CollabError::CryptoFailed(_))
+        ));
+    }
+
+    // Live survivor (peer 2) observed both preserved entries and the authoritative post-removal roster.
+    assert_eq!(live_peer.entries().len(), 2);
+    assert_eq!(live_peer.entries()[0].id, "gated-1");
+    assert_eq!(live_peer.entries()[1].id, "gated-2");
+    let live_roster: Vec<u32> = live_peer
+        .state()
+        .unwrap()
+        .participants
+        .iter()
+        .map(|participant| participant.peer_id)
+        .collect();
+    assert_eq!(live_roster, vec![HOST_PEER_ID, 2, 5]);
+
+    // Finish peer 5's snapshot sync and confirm held entries + authoritative State replay cleanly.
+    let mut sync_rounds = 0_usize;
+    while full_queue_peer.phase() != GuestSyncPhase::Live {
+        sync_rounds += 1;
+        assert!(sync_rounds < 16, "peer 5 snapshot sync failed to complete");
+        for ack in full_queue_peer.drain_outbound() {
+            host.handle_sealed_guest_envelope(&ack.envelope, &[])
+                .unwrap();
+        }
+        for chunk in host.drain_peer_outbound(5) {
+            full_queue_peer
+                .handle_sealed_host_envelope(&chunk.envelope)
+                .unwrap();
+        }
+    }
+    assert_eq!(full_queue_peer.entries().len(), snap_entries + 2);
+    assert_eq!(full_queue_peer.entries()[snap_entries].id, "gated-1");
+    assert_eq!(full_queue_peer.entries()[snap_entries + 1].id, "gated-2");
+    let peer5_roster: Vec<u32> = full_queue_peer
+        .state()
+        .unwrap()
+        .participants
+        .iter()
+        .map(|participant| participant.peer_id)
+        .collect();
+    assert_eq!(peer5_roster, vec![HOST_PEER_ID, 2, 5]);
+
+    // 6. Newly emitted post-removal broadcast_entry is ALSO gated until remaining peer Rekeys
+    //    drain, and removing the last surviving peer unblocks drain_broadcast_outbound cleanly.
+    assert!(host.remove_guest(5).unwrap());
+    assert_eq!(host.broadcast_key_epoch(), 4);
+    host.broadcast_entry(&sample_entry(
+        "post-rot-entry",
+        "must stay behind peer 2 rekey",
+    ))
+    .unwrap();
+    assert_eq!(host.queued_broadcast_len(), 2); // State(4) + post-rot-entry(4)
+    assert_eq!(host.drain_broadcast_outbound().len(), 0);
+
+    let peer2_epoch4 = host.drain_peer_outbound(2);
+    assert_eq!(peer2_epoch4.len(), 1);
+    live_peer
+        .handle_sealed_host_envelope(&peer2_epoch4[0].envelope)
+        .unwrap();
+    assert_eq!(live_peer.broadcast_key_epoch(), 4);
+
+    let epoch4_bcasts = host.drain_broadcast_outbound();
+    assert_eq!(epoch4_bcasts.len(), 2);
+    for delivery in &epoch4_bcasts {
+        live_peer
+            .handle_sealed_host_envelope(&delivery.envelope)
+            .unwrap();
+    }
+    assert_eq!(live_peer.entries().len(), 3);
+    assert_eq!(live_peer.entries()[2].id, "post-rot-entry");
+    let post_roster: Vec<u32> = live_peer
+        .state()
+        .unwrap()
+        .participants
+        .iter()
+        .map(|participant| participant.peer_id)
+        .collect();
+    assert_eq!(post_roster, vec![HOST_PEER_ID, 2]);
+
+    // Removing the final surviving guest leaves zero pending Rekeys, so drain_broadcast_outbound
+    // immediately releases the final host-only State snapshot without deadlock.
+    assert!(host.remove_guest(2).unwrap());
+    assert_eq!(host.broadcast_key_epoch(), 5);
+    let final_host_only = host.drain_broadcast_outbound();
+    assert_eq!(final_host_only.len(), 1);
+    assert_eq!(final_host_only[0].envelope.key_epoch, 5);
+    assert_eq!(host.queued_outbound_len(), 0);
 }

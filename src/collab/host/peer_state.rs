@@ -167,6 +167,23 @@ impl PeerSession {
             .count()
     }
 
+    /// Earliest host `enqueue_order` among any undrained `Rekey` envelopes queued for this peer
+    /// (in either `outbound_queue` or the `O(1)` `pending_rekey` slot).
+    pub(super) fn earliest_pending_rekey_order(&self) -> Option<u64> {
+        let queued_rekey = self
+            .outbound_queue
+            .iter()
+            .filter(|item| item.is_rekey)
+            .map(|item| item.queued.enqueue_order)
+            .min();
+        let overflow_rekey = self.pending_rekey.as_ref().map(|item| item.enqueue_order);
+        match (queued_rekey, overflow_rekey) {
+            (Some(first), Some(second)) => Some(first.min(second)),
+            (Some(order), None) | (None, Some(order)) => Some(order),
+            (None, None) => None,
+        }
+    }
+
     /// Atomically replace any unsent `Rekey` frames with `rekey`, placing it into
     /// `outbound_queue` when capacity allows or the `O(1)` `pending_rekey` slot when full.
     pub(super) fn replace_rekey(&mut self, rekey: QueuedDelivery, max_outbound_queue: usize) {
