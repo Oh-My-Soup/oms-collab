@@ -25,6 +25,23 @@ pub(super) struct QueuedDelivery {
     pub(super) delivery: RelayEnvelopeDelivery,
 }
 
+/// Outbound peer-unicast envelope tagged with whether it is a coalescible `Rekey` frame.
+#[derive(Debug, Clone)]
+pub(super) struct QueuedPeerDelivery {
+    pub(super) is_rekey: bool,
+    pub(super) queued: QueuedDelivery,
+}
+
+/// Outbound room-wide broadcast envelope paired with its already-redacted serialized wire
+/// plaintext so consecutive revocation rotations can atomically drop superseded `State`
+/// snapshots and re-seal remaining undrained broadcasts under the active epoch (`CS-37`).
+#[derive(Debug, Clone)]
+pub(super) struct QueuedBroadcast {
+    pub(super) is_state_frame: bool,
+    pub(super) redacted_plaintext: Vec<u8>,
+    pub(super) queued: QueuedDelivery,
+}
+
 /// Individually revocable single-use invite credential minted by [`crate::collab::CollabHost`].
 #[derive(Debug, Clone)]
 pub(super) struct IssuedInvite {
@@ -127,7 +144,7 @@ pub(super) struct PeerSession {
     pub(super) guest_verifying_key: CollabVerifyingKey,
     pub(super) g2h_cipher: CollabEnvelopeCipher,
     pub(super) h2g_cipher: CollabEnvelopeCipher,
-    pub(super) outbound_queue: VecDeque<QueuedDelivery>,
+    pub(super) outbound_queue: VecDeque<QueuedPeerDelivery>,
     /// Coalesced `O(1)` rekey slot ensuring revocation rekey delivery succeeds even when
     /// `outbound_queue` is temporarily full (`CS-37`).
     pub(super) pending_rekey: Option<QueuedDelivery>,
@@ -142,9 +159,36 @@ impl PeerSession {
             .saturating_add(usize::from(self.pending_rekey.is_some()))
     }
 
+    /// Number of queued non-rekey unicast envelopes currently waiting for this peer.
+    pub(super) fn non_rekey_queued_len(&self) -> usize {
+        self.outbound_queue
+            .iter()
+            .filter(|item| !item.is_rekey)
+            .count()
+    }
+
+    /// Atomically replace any unsent `Rekey` frames with `rekey`, placing it into
+    /// `outbound_queue` when capacity allows or the `O(1)` `pending_rekey` slot when full.
+    pub(super) fn replace_rekey(&mut self, rekey: QueuedDelivery, max_outbound_queue: usize) {
+        self.outbound_queue.retain(|item| !item.is_rekey);
+        self.pending_rekey = None;
+        if self.outbound_queue.len() < max_outbound_queue {
+            self.outbound_queue.push_back(QueuedPeerDelivery {
+                is_rekey: true,
+                queued: rekey,
+            });
+        } else {
+            self.pending_rekey = Some(rekey);
+        }
+    }
+
     /// Drain all queued envelopes for this peer in causal enqueue order.
     pub(super) fn drain_queued(&mut self) -> Vec<QueuedDelivery> {
-        let mut drained: Vec<QueuedDelivery> = self.outbound_queue.drain(..).collect();
+        let mut drained: Vec<QueuedDelivery> = self
+            .outbound_queue
+            .drain(..)
+            .map(|item| item.queued)
+            .collect();
         if let Some(rekey) = self.pending_rekey.take() {
             drained.push(rekey);
             drained.sort_by_key(|item| item.enqueue_order);

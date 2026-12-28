@@ -9,7 +9,8 @@ use oms_sdk::sanitize_terminal_text;
 use super::{
     CollabHost, HostGuestAction,
     peer_state::{
-        IssuedInvite, PeerSession, PendingSnapshotStream, QueuedDelivery, partition_snapshot_chunks,
+        IssuedInvite, PeerSession, PendingSnapshotStream, QueuedDelivery, QueuedPeerDelivery,
+        partition_snapshot_chunks,
     },
 };
 use crate::{
@@ -198,9 +199,12 @@ impl CollabHost {
         let mut order = self.next_enqueue_order;
         let mut queued = VecDeque::with_capacity(initial_deliveries.len());
         for delivery in initial_deliveries {
-            queued.push_back(QueuedDelivery {
-                enqueue_order: order,
-                delivery,
+            queued.push_back(QueuedPeerDelivery {
+                is_rekey: false,
+                queued: QueuedDelivery {
+                    enqueue_order: order,
+                    delivery,
+                },
             });
             order = order.saturating_add(1);
         }
@@ -403,9 +407,12 @@ impl CollabHost {
                 true,
             )?;
             let delivery = RelayEnvelopeDelivery::to_peer(peer_id, chunk_env)?;
-            session.outbound_queue.push_back(QueuedDelivery {
-                enqueue_order: order,
-                delivery,
+            session.outbound_queue.push_back(QueuedPeerDelivery {
+                is_rekey: false,
+                queued: QueuedDelivery {
+                    enqueue_order: order,
+                    delivery,
+                },
             });
             stream.mark_front_sent()?;
         }

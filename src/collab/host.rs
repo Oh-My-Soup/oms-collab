@@ -24,7 +24,7 @@ use oms_contracts::{
 };
 use oms_sdk::{Clock, SystemClock, TrustedApprovalChannel, sanitize_terminal_text};
 
-use self::peer_state::{IssuedInvite, PeerSession, QueuedDelivery};
+use self::peer_state::{IssuedInvite, PeerSession, QueuedBroadcast, QueuedDelivery};
 use crate::{
     collab::{
         approval_boundary::HostApprovalBoundary,
@@ -137,7 +137,7 @@ pub struct CollabHost {
     issued_invites: BTreeMap<CollabInviteId, IssuedInvite>,
     revoked_peers: BTreeSet<u32>,
     revoked_guest_keys: BTreeSet<[u8; VERIFYING_KEY_BYTES]>,
-    broadcast_queue: VecDeque<QueuedDelivery>,
+    broadcast_queue: VecDeque<QueuedBroadcast>,
     next_enqueue_order: u64,
     is_streaming: bool,
     active_run_id: Option<RunId>,
@@ -478,10 +478,6 @@ impl CollabHost {
 
         if !self.closed {
             self.rotate_broadcast_key_and_rekey_peers()?;
-            if self.broadcast_queue.len() < self.config.max_outbound_queue {
-                let state = self.session_state();
-                self.enqueue_broadcast_frame(HostCollabFrame::State { state })?;
-            }
         }
         Ok(true)
     }
@@ -489,7 +485,11 @@ impl CollabHost {
     /// Drain all queued outbound sealed envelopes (both per-peer unicasts and room broadcasts)
     /// in exact causal enqueue order for delivery to [`crate::collab::CollabRelayClient`].
     pub fn drain_outbound(&mut self) -> Vec<RelayEnvelopeDelivery> {
-        let mut combined: Vec<QueuedDelivery> = self.broadcast_queue.drain(..).collect();
+        let mut combined: Vec<QueuedDelivery> = self
+            .broadcast_queue
+            .drain(..)
+            .map(|item| item.queued)
+            .collect();
         for session in self.peer_sessions.values_mut() {
             combined.extend(session.drain_queued());
         }
@@ -501,7 +501,7 @@ impl CollabHost {
     pub fn drain_broadcast_outbound(&mut self) -> Vec<RelayEnvelopeDelivery> {
         self.broadcast_queue
             .drain(..)
-            .map(|item| item.delivery)
+            .map(|item| item.queued.delivery)
             .collect()
     }
 
@@ -602,47 +602,128 @@ impl CollabHost {
             .checked_add(1)
             .ok_or(CollabError::SequenceExhausted)?;
         let new_broadcast_key = CollabRoomKey::generate()?;
-        self.broadcast_key = new_broadcast_key.clone();
-        self.broadcast_key_epoch = new_epoch;
-        self.broadcast_cipher
-            .rotate_key_preserving_send_seq(new_broadcast_key);
+        let mut next_broadcast_cipher = self.broadcast_cipher.clone();
+        next_broadcast_cipher.rotate_key_preserving_send_seq(new_broadcast_key.clone());
 
-        let active_peers: Vec<u32> = self.peer_sessions.keys().copied().collect();
-        for peer_id in active_peers {
-            let Some(mut session) = self.peer_sessions.remove(&peer_id) else {
-                continue;
-            };
-            let result = self.enqueue_peer_rekey(peer_id, &mut session, new_epoch);
-            self.peer_sessions.insert(peer_id, session);
-            result?;
+        let mut next_order = self.next_enqueue_order;
+
+        // 1. Stage a fresh Rekey envelope for every active peer before any state mutation so
+        //    every peer's Rekey receives an enqueue_order strictly below all re-sealed and newly
+        //    emitted broadcasts under `new_epoch`.
+        let mut staged_rekeys: Vec<(u32, CollabEnvelopeCipher, QueuedDelivery)> =
+            Vec::with_capacity(self.peer_sessions.len());
+        let mut staged_peer_queued_total: usize = 0;
+        for (&peer_id, session) in &self.peer_sessions {
+            let order = allocate_staged_order(&mut next_order)?;
+            let mut next_h2g_cipher = session.h2g_cipher.clone();
+            let envelope = self.seal_peer_unicast_envelope(
+                &mut next_h2g_cipher,
+                peer_id,
+                HostCollabFrame::Rekey {
+                    key_epoch: new_epoch,
+                    broadcast_key: WireBroadcastKey::from_key(&new_broadcast_key),
+                },
+                false,
+            )?;
+            let delivery = RelayEnvelopeDelivery::to_peer(peer_id, envelope)?;
+            staged_rekeys.push((
+                peer_id,
+                next_h2g_cipher,
+                QueuedDelivery {
+                    enqueue_order: order,
+                    delivery,
+                },
+            ));
+            staged_peer_queued_total = staged_peer_queued_total
+                .saturating_add(session.non_rekey_queued_len().saturating_add(1));
         }
-        Ok(())
-    }
 
-    fn enqueue_peer_rekey(
-        &mut self,
-        peer_id: u32,
-        session: &mut PeerSession,
-        key_epoch: u64,
-    ) -> Result<(), CollabError> {
-        let order = self.allocate_enqueue_order()?;
-        let envelope = self.seal_peer_unicast_envelope(
-            &mut session.h2g_cipher,
-            peer_id,
-            HostCollabFrame::Rekey {
-                key_epoch,
-                broadcast_key: WireBroadcastKey::from_key(&self.broadcast_key),
-            },
-            false,
-        )?;
-        let queued = QueuedDelivery {
-            enqueue_order: order,
-            delivery: RelayEnvelopeDelivery::to_peer(peer_id, envelope)?,
-        };
-        if session.outbound_queue.len() < self.config.max_outbound_queue {
-            session.outbound_queue.push_back(queued);
-        } else {
-            session.pending_rekey = Some(queued);
+        // 2. Atomically coalesce superseded-epoch broadcasts:
+        //    - Remove superseded `State` snapshots (replaced by the authoritative post-revocation
+        //      `State` below).
+        //    - Re-seal remaining undrained non-`State` broadcasts (`Entry`, `Event`, `UiRequest`,
+        //      `UiRequestEnd`, `Notice`) under `new_epoch` with enqueue_orders strictly AFTER all
+        //      peer `Rekey` envelopes so zero superseded-epoch frames can remain queued.
+        let staged_capacity = self
+            .broadcast_queue
+            .len()
+            .saturating_add(1)
+            .min(self.config.max_outbound_queue);
+        let mut next_broadcast_queue: VecDeque<QueuedBroadcast> =
+            VecDeque::with_capacity(staged_capacity);
+        for queued_broadcast in &self.broadcast_queue {
+            if queued_broadcast.is_state_frame {
+                continue;
+            }
+            let order = allocate_staged_order(&mut next_order)?;
+            let envelope = seal_broadcast_plaintext(
+                &self.room_id,
+                &self.host_signing_key,
+                &mut next_broadcast_cipher,
+                new_epoch,
+                &queued_broadcast.redacted_plaintext,
+            )?;
+            next_broadcast_queue.push_back(QueuedBroadcast {
+                is_state_frame: false,
+                redacted_plaintext: queued_broadcast.redacted_plaintext.clone(),
+                queued: QueuedDelivery {
+                    enqueue_order: order,
+                    delivery: RelayEnvelopeDelivery::broadcast(envelope),
+                },
+            });
+        }
+
+        // 3. Append the authoritative post-revocation `State` snapshot under `new_epoch` when
+        //    broadcast queue capacity permits.
+        if next_broadcast_queue.len() < self.config.max_outbound_queue {
+            let queued_messages = u32::try_from(
+                next_broadcast_queue
+                    .len()
+                    .saturating_add(staged_peer_queued_total),
+            )
+            .unwrap_or(u32::MAX);
+            let state = CollabSessionState {
+                session_id: self.config.session_id,
+                branch_id: self.config.branch_id,
+                is_streaming: self.is_streaming,
+                queued_messages,
+                model: self.model.clone(),
+                active_run_id: self.active_run_id,
+                participants: self.participants(),
+            };
+            let redacted_plaintext =
+                self.serialize_and_redact_broadcast(HostCollabFrame::State { state })?;
+            let order = allocate_staged_order(&mut next_order)?;
+            let envelope = seal_broadcast_plaintext(
+                &self.room_id,
+                &self.host_signing_key,
+                &mut next_broadcast_cipher,
+                new_epoch,
+                &redacted_plaintext,
+            )?;
+            next_broadcast_queue.push_back(QueuedBroadcast {
+                is_state_frame: true,
+                redacted_plaintext,
+                queued: QueuedDelivery {
+                    enqueue_order: order,
+                    delivery: RelayEnvelopeDelivery::broadcast(envelope),
+                },
+            });
+        }
+
+        // 4. Atomic commit: every fallible step succeeded; apply key, epoch, queues, and
+        //    coalesced per-peer `Rekey` frames in one infallible pass.
+        self.broadcast_key = new_broadcast_key;
+        self.broadcast_key_epoch = new_epoch;
+        self.broadcast_cipher = next_broadcast_cipher;
+        self.next_enqueue_order = next_order;
+        self.broadcast_queue = next_broadcast_queue;
+        let max_queue = self.config.max_outbound_queue;
+        for (peer_id, next_h2g_cipher, rekey_queued) in staged_rekeys {
+            if let Some(session) = self.peer_sessions.get_mut(&peer_id) {
+                session.h2g_cipher = next_h2g_cipher;
+                session.replace_rekey(rekey_queued, max_queue);
+            }
         }
         Ok(())
     }
@@ -654,30 +735,38 @@ impl CollabHost {
                 self.config.max_outbound_queue
             )));
         }
+        let is_state_frame = matches!(host_frame, HostCollabFrame::State { .. });
+        let redacted_plaintext = self.serialize_and_redact_broadcast(host_frame)?;
+        let mut next_order = self.next_enqueue_order;
+        let order = allocate_staged_order(&mut next_order)?;
+        let envelope = seal_broadcast_plaintext(
+            &self.room_id,
+            &self.host_signing_key,
+            &mut self.broadcast_cipher,
+            self.broadcast_key_epoch,
+            &redacted_plaintext,
+        )?;
+        self.next_enqueue_order = next_order;
+        self.broadcast_queue.push_back(QueuedBroadcast {
+            is_state_frame,
+            redacted_plaintext,
+            queued: QueuedDelivery {
+                enqueue_order: order,
+                delivery: RelayEnvelopeDelivery::broadcast(envelope),
+            },
+        });
+        Ok(())
+    }
+
+    fn serialize_and_redact_broadcast(
+        &self,
+        host_frame: HostCollabFrame,
+    ) -> Result<Vec<u8>, CollabError> {
         let wire_frame = CollabFrame::Host(host_frame);
         let plaintext = serde_json::to_vec(&wire_frame)
             .map_err(|err| CollabError::Protocol(format!("serialize host frame failed: {err}")))?;
         // Final mandatory redaction guard on the serialized payload bytes before encryption (CS-55).
-        let scrubbed = self.redactor.redact_bytes(&plaintext)?;
-        let order = self.allocate_enqueue_order()?;
-        let params = AuthenticatedSealParams {
-            channel: CollabEnvelopeChannel::HostBroadcast,
-            room_id: &self.room_id,
-            key_epoch: self.broadcast_key_epoch,
-            sender_peer_id: HOST_PEER_ID,
-            target_peer_id: HOST_PEER_ID,
-            handshake: None,
-        };
-        let envelope = self.broadcast_cipher.seal_signed_next(
-            &params,
-            &self.host_signing_key,
-            &scrubbed.value,
-        )?;
-        self.broadcast_queue.push_back(QueuedDelivery {
-            enqueue_order: order,
-            delivery: RelayEnvelopeDelivery::broadcast(envelope),
-        });
-        Ok(())
+        Ok(self.redactor.redact_bytes(&plaintext)?.value)
     }
 
     pub(super) fn seal_peer_unicast_envelope(
@@ -707,11 +796,7 @@ impl CollabHost {
     }
 
     pub(super) fn allocate_enqueue_order(&mut self) -> Result<u64, CollabError> {
-        let current = self.next_enqueue_order;
-        self.next_enqueue_order = current
-            .checked_add(1)
-            .ok_or(CollabError::SequenceExhausted)?;
-        Ok(current)
+        allocate_staged_order(&mut self.next_enqueue_order)
     }
 
     fn ensure_open(&self) -> Result<(), CollabError> {
@@ -723,4 +808,30 @@ impl CollabHost {
             Ok(())
         }
     }
+}
+
+fn allocate_staged_order(next_order: &mut u64) -> Result<u64, CollabError> {
+    let current = *next_order;
+    *next_order = current
+        .checked_add(1)
+        .ok_or(CollabError::SequenceExhausted)?;
+    Ok(current)
+}
+
+fn seal_broadcast_plaintext(
+    room_id: &CollabRoomId,
+    host_signing_key: &CollabSigningKey,
+    cipher: &mut CollabEnvelopeCipher,
+    key_epoch: u64,
+    redacted_plaintext: &[u8],
+) -> Result<SealedCollabEnvelope, CollabError> {
+    let params = AuthenticatedSealParams {
+        channel: CollabEnvelopeChannel::HostBroadcast,
+        room_id,
+        key_epoch,
+        sender_peer_id: HOST_PEER_ID,
+        target_peer_id: HOST_PEER_ID,
+        handshake: None,
+    };
+    cipher.seal_signed_next(&params, host_signing_key, redacted_plaintext)
 }
