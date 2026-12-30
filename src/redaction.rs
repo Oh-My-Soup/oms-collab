@@ -585,7 +585,11 @@ fn scan_pem_private_keys(input: &[u8], collector: &mut RuleCollector) {
         let begin_idx = pos.saturating_add(rel_begin);
         let rest = input.get(begin_idx..).unwrap_or(&[]);
         let header_end_limit = rest.len().min(96);
-        if find_subslice(rest.get(..header_end_limit).unwrap_or(&[]), PRIVATE_KEY_MARKER).is_none()
+        if find_subslice(
+            rest.get(..header_end_limit).unwrap_or(&[]),
+            PRIVATE_KEY_MARKER,
+        )
+        .is_none()
         {
             pos = begin_idx.saturating_add(BEGIN_PREFIX.len());
             continue;
@@ -594,8 +598,7 @@ fn scan_pem_private_keys(input: &[u8], collector: &mut RuleCollector) {
         let mut end_cursor = begin_idx.saturating_add(BEGIN_PREFIX.len());
         let mut matched_end = None;
         while end_cursor < input.len() {
-            let Some(rel_end) =
-                find_subslice(input.get(end_cursor..).unwrap_or(&[]), END_PREFIX)
+            let Some(rel_end) = find_subslice(input.get(end_cursor..).unwrap_or(&[]), END_PREFIX)
             else {
                 break;
             };
@@ -888,8 +891,12 @@ fn percent_decoded_ranges(input: &[u8]) -> (Vec<u8>, Vec<Range<usize>>) {
     while pos < input.len() {
         if input.get(pos) == Some(&b'%') {
             if let (Some(high), Some(low)) = (
-                input.get(pos.saturating_add(1)).and_then(|byte| hex_value(*byte)),
-                input.get(pos.saturating_add(2)).and_then(|byte| hex_value(*byte)),
+                input
+                    .get(pos.saturating_add(1))
+                    .and_then(|byte| hex_value(*byte)),
+                input
+                    .get(pos.saturating_add(2))
+                    .and_then(|byte| hex_value(*byte)),
             ) {
                 decoded.push((high << 4) | low);
                 mapping.push(pos..pos.saturating_add(3));

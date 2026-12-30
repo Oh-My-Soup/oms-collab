@@ -768,9 +768,7 @@ fn share_redaction_rejects_sub_session_key_collisions() {
     snapshot
         .sub_sessions
         .insert("secret-alpha".to_owned(), sub.clone());
-    snapshot
-        .sub_sessions
-        .insert("secret-beta".to_owned(), sub);
+    snapshot.sub_sessions.insert("secret-beta".to_owned(), sub);
     assert!(matches!(
         SharePackager::new(redactor).package(&snapshot, ShareBudget::Relay1MiB),
         Err(CollabError::RedactionFailed(_))

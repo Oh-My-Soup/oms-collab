@@ -356,7 +356,6 @@ fn parse_collab_link_inner(raw: &str, depth: u8) -> Result<CollabLink, CollabErr
         ));
     }
 
-
     // Browser fragments are classified before relay `/r/` paths because viewer deployments may
     // themselves live under a `/r/` prefix.
     if matches!(parsed.scheme(), "http" | "https") {

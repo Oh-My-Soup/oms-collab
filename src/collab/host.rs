@@ -386,8 +386,7 @@ impl CollabHost {
                 message: "Host is awaiting local security approval.".to_owned(),
             })?;
         }
-        self.approval_boundary
-            .prepare_local_host_approval(request)
+        self.approval_boundary.prepare_local_host_approval(request)
     }
 
     /// Convenience approval request; callers needing to drain the notice before waiting should

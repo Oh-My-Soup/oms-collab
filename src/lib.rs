@@ -41,12 +41,11 @@ pub use collab::{
     DEFAULT_SNAPSHOT_ACK_WINDOW, GuestCollabFrame, GuestEvent, GuestSyncPhase, HOST_PEER_ID,
     HostApprovalBoundary, HostCollabFrame, HostGuestAction, MAX_SEALED_ENVELOPE_BYTES,
     PreparedHostApproval, QrInk, QrLevel, QrSymbol, RelayDeliveryTarget, RelayEnvelopeDelivery,
-    RelayPollBatch, RelayRecipient,
-    SealedCollabEnvelope, SessionKeyContext, TranscriptCursor, TranscriptPage,
-    TranscriptPageLimits, TranscriptPager, WireBroadcastKey, derive_session_keys, encode_qr,
-    format_authenticated_collab_link, format_authenticated_collab_web_link, format_collab_link,
-    format_collab_web_link, parse_collab_link, render_qr_unicode, render_qr_unicode_with_options,
-    shrink_replicated_entry,
+    RelayPollBatch, RelayRecipient, SealedCollabEnvelope, SessionKeyContext, TranscriptCursor,
+    TranscriptPage, TranscriptPageLimits, TranscriptPager, WireBroadcastKey, derive_session_keys,
+    encode_qr, format_authenticated_collab_link, format_authenticated_collab_web_link,
+    format_collab_link, format_collab_web_link, parse_collab_link, render_qr_unicode,
+    render_qr_unicode_with_options, shrink_replicated_entry,
 };
 pub use error::{
     CollabError, MAX_ERROR_DIAGNOSTIC_BYTES, SCRUBBED_PLACEHOLDER, SsrfViolationKind,

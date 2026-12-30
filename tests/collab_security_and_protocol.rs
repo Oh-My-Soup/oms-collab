@@ -1574,7 +1574,12 @@ async fn prepared_approval_releases_on_drop_and_notice_can_drain_before_wait() {
     let pending = host.prepare_host_approval(request.clone()).unwrap();
     assert_eq!(host.drain_outbound().len(), 1);
     drop(pending);
-    let decision = host.prepare_host_approval(request).unwrap().wait().await.unwrap();
+    let decision = host
+        .prepare_host_approval(request)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
     assert!(matches!(decision, ApprovalDecision::ApprovedOnce { .. }));
 }
 
@@ -1621,22 +1626,26 @@ fn browser_fragments_precede_viewer_r_paths_and_insecure_public_links_fail() {
         key.to_base64url()
     );
     assert_eq!(parse_collab_link(&browser).unwrap().room_id, room_id);
-    assert!(format_collab_web_link(
-        "wss://relay.example.test",
-        "http://app.example.test",
-        &room_id,
-        &key,
-        None,
-    )
-    .is_err());
-    assert!(format_collab_web_link(
-        "ws://127.0.0.1:9000",
-        "http://localhost:3000",
-        &room_id,
-        &key,
-        None,
-    )
-    .is_ok());
+    assert!(
+        format_collab_web_link(
+            "wss://relay.example.test",
+            "http://app.example.test",
+            &room_id,
+            &key,
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        format_collab_web_link(
+            "ws://127.0.0.1:9000",
+            "http://localhost:3000",
+            &room_id,
+            &key,
+            None,
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -1676,9 +1685,13 @@ fn replicated_secret_ids_use_stable_room_mapping_and_preserve_parent_links() {
     let mapped = guest.entries()[0].id.clone();
     assert!(mapped.starts_with("redacted-id-"));
     assert_eq!(guest.entries()[0].entry_type, "[REDACTED]");
-    assert_eq!(guest.entries()[1].parent_id.as_deref(), Some(mapped.as_str()));
+    assert_eq!(
+        guest.entries()[1].parent_id.as_deref(),
+        Some(mapped.as_str())
+    );
 
-    host.broadcast_entry(&sample_entry(secret_id, "again")).unwrap();
+    host.broadcast_entry(&sample_entry(secret_id, "again"))
+        .unwrap();
     let delivery = host.drain_broadcast_outbound();
     let events = guest
         .handle_sealed_host_envelope(&delivery[0].envelope)

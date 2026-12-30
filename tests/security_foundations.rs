@@ -471,8 +471,7 @@ fn url_path_and_query_scan_known_tokens_without_weakening_structural_redaction()
 
 #[test]
 fn percent_encoded_url_tokens_redact_with_raw_span_mapping_in_payloads_and_diagnostics() {
-    let encoded =
-        "https://example.test/api/%67%68%70%5f0123456789abcdef012345?q=%73%6b%2d%70%72%6f%6a%2d0123456789abcdefghij";
+    let encoded = "https://example.test/api/%67%68%70%5f0123456789abcdef012345?q=%73%6b%2d%70%72%6f%6a%2d0123456789abcdefghij";
     let payload = PayloadRedactor::new().redact_str(encoded).unwrap();
     assert!(payload.redacted);
     assert!(!payload.value.contains("%67%68%70"));

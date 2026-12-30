@@ -220,7 +220,10 @@ impl TranscriptPager {
         // Parse and redact complete JSONL records before returning text for encryption. This
         // catches credentials hidden behind JSON escapes while preserving untouched raw records.
         let scrubbed = self.redactor.redact_jsonl_records(&bounded_page.text)?;
-        let backwards = matches!(cursor, TranscriptCursor::Tail | TranscriptCursor::Before { .. });
+        let backwards = matches!(
+            cursor,
+            TranscriptCursor::Tail | TranscriptCursor::Before { .. }
+        );
         let (text, start_byte, end_byte) = fit_page_output(
             scrubbed.value,
             &original_spans,
