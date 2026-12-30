@@ -1461,7 +1461,8 @@ fn transcript_structurally_redacts_registered_numeric_scalars() {
 
 #[test]
 fn transcript_whole_page_pass_redacts_pem_spanning_parser_rejected_lines() {
-    let input = b"-----BEGIN PRIVATE KEY-----\nMIIE-secret-body-0123456789\n-----END PRIVATE KEY-----\n";
+    let input =
+        b"-----BEGIN PRIVATE KEY-----\nMIIE-secret-body-0123456789\n-----END PRIVATE KEY-----\n";
     let page = TranscriptPager::new(PayloadRedactor::new())
         .read_bytes_page(input, TranscriptCursor::After { byte: 0 })
         .unwrap();
@@ -1473,7 +1474,8 @@ fn transcript_whole_page_pass_redacts_pem_spanning_parser_rejected_lines() {
 
 #[test]
 fn transcript_fails_closed_when_escaped_json_record_is_structurally_invalid() {
-    let input = br#"{"credential":"ghp_\u0030\u0031\u0032\u0033\u0034\u0035\u0036\u0037\u0038\u0039abcdef"
+    let input =
+        br#"{"credential":"ghp_\u0030\u0031\u0032\u0033\u0034\u0035\u0036\u0037\u0038\u0039abcdef"
 "#;
     assert!(matches!(
         TranscriptPager::new(PayloadRedactor::new())

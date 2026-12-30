@@ -690,10 +690,10 @@ impl CollabGuest {
             )));
         }
 
-        let cipher_before = self
-            .pending_snapshot_ack
-            .as_ref()
-            .map_or_else(|| self.g2h_cipher.clone(), |pending| pending.cipher_before.clone());
+        let cipher_before = self.pending_snapshot_ack.as_ref().map_or_else(
+            || self.g2h_cipher.clone(),
+            |pending| pending.cipher_before.clone(),
+        );
         let mut next_cipher = cipher_before.clone();
         let wire_frame = CollabFrame::Guest(GuestCollabFrame::SnapshotAck { chunks_received });
         let plaintext = serde_json::to_vec(&wire_frame)
@@ -1004,11 +1004,9 @@ mod tests {
         let mut guest = syncing_guest(expected_entries);
         guest.pending_entries =
             vec![snapshot_entry("pending"); MAX_SNAPSHOT_ENTRIES.saturating_sub(1)];
-        guest
-            .held_frames
-            .push_back(HostCollabFrame::Entry {
-                entry: snapshot_entry("held"),
-            });
+        guest.held_frames.push_back(HostCollabFrame::Entry {
+            entry: snapshot_entry("held"),
+        });
 
         assert!(matches!(
             guest.apply_host_frame(HostCollabFrame::SnapshotChunk {

@@ -461,6 +461,10 @@ fn url_path_and_query_scan_known_tokens_without_weakening_structural_redaction()
     assert!(!output.value.contains(query_token));
     assert!(!output.value.contains("alice:password123"));
     assert!(!output.value.contains("FragmentSecret0123456789"));
-    assert!(output.value.starts_with("https://[REDACTED]@example.test/prefix"));
+    assert!(
+        output
+            .value
+            .starts_with("https://[REDACTED]@example.test/prefix")
+    );
     assert!(output.value.ends_with("#[REDACTED]"));
 }

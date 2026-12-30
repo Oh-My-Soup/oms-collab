@@ -442,8 +442,7 @@ impl TranscriptPager {
             } else {
                 text.push_str(line);
             }
-            raw_offset =
-                raw_offset.saturating_add(u64::try_from(line_bytes).unwrap_or(u64::MAX));
+            raw_offset = raw_offset.saturating_add(u64::try_from(line_bytes).unwrap_or(u64::MAX));
         }
         RawPage {
             text,
