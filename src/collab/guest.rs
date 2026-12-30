@@ -591,14 +591,14 @@ impl CollabGuest {
     }
 
     fn apply_live_frame(&mut self, frame: HostCollabFrame) -> Result<Vec<GuestEvent>, CollabError> {
-        self.preflight_live_frame(&frame, self.entries.len())?;
+        Self::preflight_live_frame(&frame, self.entries.len())?;
         Ok(self.apply_prevalidated_live_frame(frame))
     }
 
     fn preflight_held_frames(&self, initial_entries: usize) -> Result<(), CollabError> {
         let mut projected_entries = initial_entries;
         for frame in &self.held_frames {
-            self.preflight_live_frame(frame, projected_entries)?;
+            Self::preflight_live_frame(frame, projected_entries)?;
             if matches!(frame, HostCollabFrame::Entry { .. }) {
                 projected_entries = projected_entries.checked_add(1).ok_or_else(|| {
                     CollabError::CapacityExceeded("guest replica entry count overflow".to_owned())
@@ -609,7 +609,6 @@ impl CollabGuest {
     }
 
     fn preflight_live_frame(
-        &self,
         frame: &HostCollabFrame,
         current_entries: usize,
     ) -> Result<(), CollabError> {
@@ -1024,7 +1023,7 @@ mod tests {
             }
         );
         assert_eq!(guest.pending_entries.len(), MAX_SNAPSHOT_ENTRIES - 1);
-        assert!(guest.entries.is_empty());
+        assert_eq!(guest.entries.len(), 0);
         assert!(guest.pending_snapshot_ack.is_none());
         assert_eq!(guest.held_frames.len(), 1);
     }

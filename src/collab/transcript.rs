@@ -437,7 +437,8 @@ impl TranscriptPager {
                     "display": true,
                     "content": format!("[transcript entry, {line_bytes} bytes omitted for collab session: too large to send]"),
                 });
-                text.push_str(&format!("{placeholder}\n"));
+                text.push_str(&placeholder.to_string());
+                text.push('\n');
                 omitted_oversized_line = true;
             } else {
                 text.push_str(line);
