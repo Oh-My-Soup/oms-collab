@@ -468,3 +468,65 @@ fn url_path_and_query_scan_known_tokens_without_weakening_structural_redaction()
     );
     assert!(output.value.ends_with("#[REDACTED]"));
 }
+
+#[test]
+fn percent_encoded_url_tokens_redact_with_raw_span_mapping_in_payloads_and_diagnostics() {
+    let encoded =
+        "https://example.test/api/%67%68%70%5f0123456789abcdef012345?q=%73%6b%2d%70%72%6f%6a%2d0123456789abcdefghij";
+    let payload = PayloadRedactor::new().redact_str(encoded).unwrap();
+    assert!(payload.redacted);
+    assert!(!payload.value.contains("%67%68%70"));
+    assert!(!payload.value.contains("%73%6b%2d"));
+    assert!(payload.value.starts_with("https://example.test/api/"));
+    let diagnostic = scrub_diagnostic_text(encoded);
+    assert!(!diagnostic.contains("%67%68%70"));
+    assert!(!diagnostic.contains("%73%6b%2d"));
+    assert!(diagnostic.starts_with("https://example.test/api/"));
+}
+
+#[test]
+fn overlapping_explicit_secrets_are_replaced_as_one_merged_interval() {
+    let redactor = PayloadRedactor::with_secrets(["abcdefgh", "cdefghij"]).unwrap();
+    let output = redactor.redact_str("xxabcdefghijyy").unwrap();
+    assert_eq!(output.value, "xx[REDACTED]yy");
+}
+
+#[test]
+fn structured_redaction_rejects_object_key_collisions() {
+    let redactor = PayloadRedactor::with_secrets(["secret-alpha", "secret-beta"]).unwrap();
+    let value = serde_json::json!({
+        "secret-alpha": 1,
+        "secret-beta": 2,
+    });
+    assert!(matches!(
+        redactor.redact_json_value(&value),
+        Err(CollabError::RedactionFailed(_))
+    ));
+}
+
+#[test]
+fn shared_pem_chunks_fail_atomically_when_the_complete_second_span_cannot_fit() {
+    let mut input = String::new();
+    for idx in 0..(MAX_REDACTION_RULES - 2) {
+        writeln!(
+            input,
+            "-----BEGIN PRIVATE KEY-----\nsmall-shared-capacity-{idx:04}\n-----END PRIVATE KEY-----"
+        )
+        .unwrap();
+    }
+    let common = "Q".repeat(4_500);
+    writeln!(
+        input,
+        "-----BEGIN RSA PRIVATE KEY-----\n{common}tail-one\n-----END RSA PRIVATE KEY-----"
+    )
+    .unwrap();
+    writeln!(
+        input,
+        "-----BEGIN RSA PRIVATE KEY-----\n{common}tail-two\n-----END RSA PRIVATE KEY-----"
+    )
+    .unwrap();
+    assert!(matches!(
+        PayloadRedactor::new().redact_str(&input),
+        Err(CollabError::RedactionFailed(_))
+    ));
+}

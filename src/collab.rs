@@ -30,7 +30,7 @@ pub mod transcript;
 
 pub use approval_boundary::{
     HostApprovalBoundary, MAX_ACTIVE_HOST_APPROVALS, MAX_PENDING_GUEST_UI_REQUESTS,
-    host_ui_request_id, host_ui_response_id,
+    PreparedHostApproval, host_ui_request_id, host_ui_response_id,
 };
 pub use crypto::{
     AuthenticatedSealParams, CollabEnvelopeAad, CollabEnvelopeChannel, CollabEnvelopeCipher,

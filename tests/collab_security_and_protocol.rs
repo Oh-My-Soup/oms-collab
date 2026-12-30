@@ -517,6 +517,7 @@ async fn remote_control_guest_cannot_forge_or_resolve_host_approval_r16() {
     // 5. Remote guest attempts approval-granting slash commands.
     for cmd in [
         "/approve 1",
+        "/\u{001b}[31mapprove 2\u{001b}[0m",
         "/grant fs_write",
         "/yolo",
         "/allow-tool shell",
@@ -548,7 +549,7 @@ async fn remote_control_guest_cannot_forge_or_resolve_host_approval_r16() {
         }),
         Err(CollabError::ApprovalIsolationViolation(_))
     ));
-    assert_eq!(host.approval_boundary().blocked_remote_attempts(), 7);
+    assert_eq!(host.approval_boundary().blocked_remote_attempts(), 8);
 
     // 7. Evidence (CS-53): a legitimate non-security HostUiRequest CAN be answered by Control guest.
     host.broadcast_host_ui_request(HostUiRequest::SelectOption {
@@ -1481,5 +1482,209 @@ fn transcript_fails_closed_when_escaped_json_record_is_structurally_invalid() {
         TranscriptPager::new(PayloadRedactor::new())
             .read_bytes_page(input, TranscriptCursor::After { byte: 0 }),
         Err(CollabError::RedactionFailed(_))
+    ));
+}
+
+#[test]
+fn transcript_inspects_omitted_source_and_enforces_output_budget_with_continuation() {
+    let giant_pem = format!(
+        "-----BEGIN PRIVATE KEY-----{}-----END PRIVATE KEY-----\n",
+        "A".repeat(70_000)
+    );
+    let strict = TranscriptPager::with_limits(
+        TranscriptPageLimits::clamped(512, 64, 128 * 1024),
+        PayloadRedactor::new(),
+    );
+    assert!(matches!(
+        strict.read_bytes_page(giant_pem.as_bytes(), TranscriptCursor::After { byte: 0 }),
+        Err(CollabError::RedactionFailed(_))
+    ));
+
+    let line = "12345678 12345678 abcdefgh\n";
+    let input = format!("{line}{line}");
+    let pager = TranscriptPager::with_limits(
+        TranscriptPageLimits::clamped(64, 64, 4_096),
+        PayloadRedactor::with_secrets(["12345678", "abcdefgh"]).unwrap(),
+    );
+    let first = pager
+        .read_bytes_page(input.as_bytes(), TranscriptCursor::After { byte: 0 })
+        .unwrap();
+    assert!(first.text.len() <= 64);
+    assert_eq!(first.end_byte, line.len() as u64);
+    let second = pager
+        .read_bytes_page(
+            input.as_bytes(),
+            TranscriptCursor::After {
+                byte: first.end_byte,
+            },
+        )
+        .unwrap();
+    assert!(second.text.len() <= 64);
+    assert_eq!(second.end_byte, input.len() as u64);
+}
+
+#[test]
+fn transcript_backward_exact_limit_and_owner_generation_identity_are_stable() {
+    let line = format!("{{\"v\":\"{}\"}}\n", "x".repeat(55));
+    assert_eq!(line.len(), 64);
+    let pager = TranscriptPager::with_limits(
+        TranscriptPageLimits::clamped(64, 64, 4_096),
+        PayloadRedactor::new(),
+    );
+    let page = pager
+        .read_bytes_page(
+            line.as_bytes(),
+            TranscriptCursor::Before {
+                byte: line.len() as u64,
+            },
+        )
+        .unwrap();
+    assert_eq!(page.start_byte, 0);
+    assert_eq!(page.text, line);
+
+    let first_generation = TranscriptPager::new(PayloadRedactor::new())
+        .with_generation_identity("rewrite-1")
+        .read_bytes_page(line.as_bytes(), TranscriptCursor::Tail)
+        .unwrap()
+        .generation;
+    let second_generation = TranscriptPager::new(PayloadRedactor::new())
+        .with_generation_identity("rewrite-2")
+        .read_bytes_page(line.as_bytes(), TranscriptCursor::Tail)
+        .unwrap()
+        .generation;
+    assert_ne!(first_generation, second_generation);
+}
+
+#[tokio::test]
+async fn prepared_approval_releases_on_drop_and_notice_can_drain_before_wait() {
+    let approvals = Arc::new(RecordingApprovalChannel::approving());
+    let mut host = CollabHost::start(
+        CollabHostConfig::new(
+            SessionId::new(500),
+            BranchId::new(1),
+            "host",
+            "wss://relay.example.test",
+            CollabRole::Control,
+        ),
+        PayloadRedactor::new(),
+        approvals,
+    )
+    .unwrap();
+    let request = sample_approval_request("approval:detached");
+    let pending = host.prepare_host_approval(request.clone()).unwrap();
+    assert_eq!(host.drain_outbound().len(), 1);
+    drop(pending);
+    let decision = host.prepare_host_approval(request).unwrap().wait().await.unwrap();
+    assert!(matches!(decision, ApprovalDecision::ApprovedOnce { .. }));
+}
+
+#[test]
+fn replication_preserves_large_ids_or_errors_and_bounds_final_events() {
+    let huge_id = "I".repeat(1024 * 1024);
+    let entry = CollabEntry {
+        id: huge_id,
+        ..sample_entry("ignored", &"x".repeat(1024 * 1024))
+    };
+    assert!(matches!(
+        shrink_replicated_entry(&entry),
+        Err(CollabError::FrameTooLarge { .. })
+    ));
+
+    let mut host = CollabHost::start(
+        CollabHostConfig::new(
+            SessionId::new(501),
+            BranchId::new(1),
+            "host",
+            "wss://relay.example.test",
+            CollabRole::Control,
+        ),
+        PayloadRedactor::new(),
+        Arc::new(RecordingApprovalChannel::approving()),
+    )
+    .unwrap();
+    assert!(matches!(
+        host.broadcast_event(&EngineEvent::Warning {
+            code: "large".to_owned(),
+            message: "E".repeat(1024 * 1024),
+        }),
+        Err(CollabError::FrameTooLarge { .. })
+    ));
+}
+
+#[test]
+fn browser_fragments_precede_viewer_r_paths_and_insecure_public_links_fail() {
+    let room_id = CollabRoomId::generate().unwrap();
+    let key = CollabRoomKey::generate().unwrap();
+    let browser = format!(
+        "https://app.example.test/r/viewer/#{}.{}",
+        room_id,
+        key.to_base64url()
+    );
+    assert_eq!(parse_collab_link(&browser).unwrap().room_id, room_id);
+    assert!(format_collab_web_link(
+        "wss://relay.example.test",
+        "http://app.example.test",
+        &room_id,
+        &key,
+        None,
+    )
+    .is_err());
+    assert!(format_collab_web_link(
+        "ws://127.0.0.1:9000",
+        "http://localhost:3000",
+        &room_id,
+        &key,
+        None,
+    )
+    .is_ok());
+}
+
+#[test]
+fn replicated_secret_ids_use_stable_room_mapping_and_preserve_parent_links() {
+    let secret_id = "secret-entry-id-0123456789";
+    let secret_type = "secret-entry-type-012345";
+    let redactor = PayloadRedactor::with_secrets([secret_id, secret_type]).unwrap();
+    let mut host = CollabHost::start(
+        CollabHostConfig::new(
+            SessionId::new(502),
+            BranchId::new(1),
+            "host",
+            "wss://relay.example.test",
+            CollabRole::ViewOnly,
+        ),
+        redactor,
+        Arc::new(RecordingApprovalChannel::approving()),
+    )
+    .unwrap();
+    let mut first = sample_entry(secret_id, "first");
+    first.entry_type = secret_type.to_owned();
+    let mut child = sample_entry("child-safe", "child");
+    child.parent_id = Some(secret_id.to_owned());
+    let mut guest = CollabGuest::connect(
+        host.invite_link(CollabRole::ViewOnly).unwrap(),
+        CollabGuestConfig::new(77, "viewer").unwrap(),
+    )
+    .unwrap();
+    let hello = guest.drain_outbound();
+    host.handle_sealed_guest_envelope(&hello[0].envelope, &[first, child])
+        .unwrap();
+    for delivery in host.drain_outbound() {
+        guest
+            .handle_sealed_host_envelope(&delivery.envelope)
+            .unwrap();
+    }
+    let mapped = guest.entries()[0].id.clone();
+    assert!(mapped.starts_with("redacted-id-"));
+    assert_eq!(guest.entries()[0].entry_type, "[REDACTED]");
+    assert_eq!(guest.entries()[1].parent_id.as_deref(), Some(mapped.as_str()));
+
+    host.broadcast_entry(&sample_entry(secret_id, "again")).unwrap();
+    let delivery = host.drain_broadcast_outbound();
+    let events = guest
+        .handle_sealed_host_envelope(&delivery[0].envelope)
+        .unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [GuestEvent::EntryAppended(entry)] if entry.id == mapped
     ));
 }

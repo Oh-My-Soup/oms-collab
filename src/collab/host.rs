@@ -27,7 +27,7 @@ use oms_sdk::{Clock, SystemClock, TrustedApprovalChannel, sanitize_terminal_text
 use self::peer_state::{IssuedInvite, PeerSession, QueuedBroadcast, QueuedDelivery};
 use crate::{
     collab::{
-        approval_boundary::HostApprovalBoundary,
+        approval_boundary::{HostApprovalBoundary, PreparedHostApproval},
         crypto::{
             AuthenticatedSealParams, CollabEnvelopeChannel, CollabEnvelopeCipher, CollabRoomId,
             CollabRoomKey, CollabWriteToken, SealedCollabEnvelope,
@@ -43,8 +43,8 @@ use crate::{
         protocol::{
             CollabEntry, CollabFrame, CollabParticipant, CollabRole, CollabSessionState,
             HOST_PEER_ID, HostCollabFrame, MAX_FRAME_QUEUE_DEPTH, MAX_ISSUED_INVITES,
-            MAX_REVOKED_CREDENTIALS, MAX_ROOM_PARTICIPANTS, WireBroadcastKey,
-            shrink_replicated_entry,
+            MAX_REPLICATED_PAYLOAD_BYTES, MAX_REVOKED_CREDENTIALS, MAX_ROOM_PARTICIPANTS,
+            WireBroadcastKey, shrink_replicated_entry,
         },
         relay::RelayEnvelopeDelivery,
     },
@@ -374,16 +374,12 @@ impl CollabHost {
         self.enqueue_broadcast_frame(HostCollabFrame::State { state })
     }
 
-    /// Request a capability approval strictly on the host's local [`TrustedApprovalChannel`]
-    /// (`RFC-0001 R16`).
-    ///
-    /// Broadcasts only a non-actionable read-only status notice to guests (`HostCollabFrame::Notice`)
-    /// so guests know the host is waiting for local operator approval without receiving the
-    /// `approval_id`, `AuthorizationBinding`, or any means to answer it.
-    pub async fn request_host_approval(
+    /// Prepare a host-local approval, queueing the non-actionable guest notice before returning
+    /// a detached, cancellation-safe wait handle.
+    pub fn prepare_host_approval(
         &mut self,
         request: ApprovalRequest,
-    ) -> Result<ApprovalDecision, CollabError> {
+    ) -> Result<PreparedHostApproval, CollabError> {
         self.ensure_open()?;
         if self.broadcast_queue.len() < self.config.max_outbound_queue {
             self.enqueue_broadcast_frame(HostCollabFrame::Notice {
@@ -391,8 +387,16 @@ impl CollabHost {
             })?;
         }
         self.approval_boundary
-            .request_local_host_approval(request)
-            .await
+            .prepare_local_host_approval(request)
+    }
+
+    /// Convenience approval request; callers needing to drain the notice before waiting should
+    /// use [`Self::prepare_host_approval`] and await the returned handle separately.
+    pub async fn request_host_approval(
+        &mut self,
+        request: ApprovalRequest,
+    ) -> Result<ApprovalDecision, CollabError> {
+        self.prepare_host_approval(request)?.wait().await
     }
 
     /// Broadcast a non-security [`HostUiRequest`] (never an `ApprovalRequest`) to guests.
@@ -423,11 +427,20 @@ impl CollabHost {
         self.enqueue_broadcast_frame(HostCollabFrame::Entry { entry: bounded })
     }
 
-    /// Redact, encrypt, sign, and enqueue a public [`EngineEvent`].
+    /// Redact, enforce the final serialized 1 MiB frame ceiling, encrypt, and enqueue an event.
     pub fn broadcast_event(&mut self, event: &EngineEvent) -> Result<(), CollabError> {
         self.ensure_open()?;
         let scrubbed = self.redact_engine_event(event)?;
-        self.enqueue_broadcast_frame(HostCollabFrame::Event { event: scrubbed })
+        let frame = HostCollabFrame::Event { event: scrubbed };
+        let encoded = serde_json::to_vec(&CollabFrame::Host(frame.clone()))
+            .map_err(|err| CollabError::Protocol(format!("serialize host event failed: {err}")))?;
+        if encoded.len() > MAX_REPLICATED_PAYLOAD_BYTES {
+            return Err(CollabError::FrameTooLarge {
+                actual_bytes: encoded.len(),
+                limit_bytes: MAX_REPLICATED_PAYLOAD_BYTES,
+            });
+        }
+        self.enqueue_broadcast_frame(frame)
     }
 
     /// Verify Ed25519 signature, decrypt with the peer's unique X25519+HKDF `g2h` subkey,

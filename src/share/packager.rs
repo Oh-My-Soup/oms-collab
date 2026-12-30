@@ -204,13 +204,21 @@ impl SharePackager {
                     &mut dropped_opaque,
                 )?);
             }
-            sub_sessions.insert(
-                key_out.value,
-                ShareSubSession {
-                    header: sub_header,
-                    entries: sub_entries,
-                },
-            );
+            if sub_sessions
+                .insert(
+                    key_out.value.clone(),
+                    ShareSubSession {
+                        header: sub_header,
+                        entries: sub_entries,
+                    },
+                )
+                .is_some()
+            {
+                return Err(CollabError::RedactionFailed(format!(
+                    "redaction caused duplicate sub-session key `{}`",
+                    key_out.value
+                )));
+            }
         }
 
         Ok((

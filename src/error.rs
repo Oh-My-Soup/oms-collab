@@ -170,16 +170,13 @@ pub fn scrub_diagnostic_text(raw: &str) -> String {
     while !remaining.is_empty() {
         if let Some(parsed) = crate::redaction::parse_url_token(remaining.as_bytes(), 0) {
             let token = remaining.get(..parsed.len).unwrap_or("");
+            let ranges =
+                crate::redaction::parsed_url_sensitive_ranges(token.as_bytes(), &parsed);
             let mut cursor = 0;
-            if let Some(userinfo) = parsed.userinfo {
-                sanitized.push_str(token.get(cursor..userinfo.start).unwrap_or(""));
+            for range in ranges {
+                sanitized.push_str(token.get(cursor..range.start).unwrap_or(""));
                 sanitized.push_str(SCRUBBED_PLACEHOLDER);
-                cursor = userinfo.end;
-            }
-            if let Some(fragment) = parsed.fragment {
-                sanitized.push_str(token.get(cursor..fragment.start).unwrap_or(""));
-                sanitized.push_str(SCRUBBED_PLACEHOLDER);
-                cursor = fragment.end;
+                cursor = range.end;
             }
             sanitized.push_str(token.get(cursor..).unwrap_or(""));
             remaining = remaining.get(parsed.len..).unwrap_or("");

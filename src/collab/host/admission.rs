@@ -282,8 +282,9 @@ impl CollabHost {
                 "unexpected Hello frame on established GuestUnicast channel".to_owned(),
             ));
         }
+        let guest_frame = canonicalize_guest_frame(guest_frame);
 
-        // Enforce R16 approval isolation and role permissions before any command translation.
+        // Validate and dispatch the exact same canonical frame.
         self.approval_boundary
             .validate_guest_frame(role, &guest_frame)?;
 
@@ -350,7 +351,7 @@ impl CollabHost {
                 Ok(HostGuestAction::SlashCommand {
                     from_peer_id: peer_id,
                     req_id,
-                    command: sanitize_terminal_text(&command),
+                    command,
                 })
             }
             GuestCollabFrame::SnapshotAck { chunks_received } => {
@@ -485,5 +486,15 @@ fn authenticate_invite_role(
         Err(CollabError::PermissionDenied(
             "invalid write token in guest hello".to_owned(),
         ))
+    }
+}
+
+fn canonicalize_guest_frame(frame: GuestCollabFrame) -> GuestCollabFrame {
+    match frame {
+        GuestCollabFrame::SlashCommand { req_id, command } => GuestCollabFrame::SlashCommand {
+            req_id,
+            command: sanitize_terminal_text(&command),
+        },
+        other => other,
     }
 }

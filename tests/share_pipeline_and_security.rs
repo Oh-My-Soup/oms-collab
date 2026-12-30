@@ -756,3 +756,23 @@ fn package_rejects_final_json_that_is_valid_value_but_not_a_share_snapshot() {
         Err(CollabError::RedactionFailed(_))
     ));
 }
+
+#[test]
+fn share_redaction_rejects_sub_session_key_collisions() {
+    let redactor = PayloadRedactor::with_secrets(["secret-alpha", "secret-beta"]).unwrap();
+    let mut snapshot = minimal_snapshot(Vec::new());
+    let sub = ShareSubSession {
+        header: snapshot.header.clone(),
+        entries: Vec::new(),
+    };
+    snapshot
+        .sub_sessions
+        .insert("secret-alpha".to_owned(), sub.clone());
+    snapshot
+        .sub_sessions
+        .insert("secret-beta".to_owned(), sub);
+    assert!(matches!(
+        SharePackager::new(redactor).package(&snapshot, ShareBudget::Relay1MiB),
+        Err(CollabError::RedactionFailed(_))
+    ));
+}

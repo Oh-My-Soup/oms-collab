@@ -4,7 +4,7 @@
 //! keys, invite identifiers, and optional write tokens reside exclusively in the client-side
 //! `#fragment` so HTTP servers and proxy access logs never observe key material (`CS-54`, `R19`).
 
-use std::fmt;
+use std::{fmt, net::IpAddr};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use url::Url;
@@ -146,9 +146,15 @@ pub fn normalize_relay_base_url(relay_url: &str) -> Result<Url, CollabError> {
             "relay base URL must not include a query string or fragment".to_owned(),
         ));
     }
+    let loopback = is_explicit_loopback_url(&parsed);
     let scheme = match parsed.scheme() {
         "wss" | "https" => "wss",
-        "ws" | "http" => "ws",
+        "ws" | "http" if loopback => "ws",
+        "ws" | "http" => {
+            return Err(CollabError::InvalidLink(
+                "insecure relay URLs are permitted only for localhost or loopback".to_owned(),
+            ));
+        }
         other => {
             return Err(CollabError::InvalidLink(format!(
                 "unsupported relay URL scheme `{other}`"
@@ -259,9 +265,9 @@ fn format_collab_web_link_inner(
 ) -> Result<Zeroizing<String>, CollabError> {
     let web = Url::parse(web_base_url.trim())
         .map_err(|_| CollabError::InvalidLink("invalid collab web URL".to_owned()))?;
-    if !matches!(web.scheme(), "https" | "http") {
+    if web.scheme() != "https" && !(web.scheme() == "http" && is_explicit_loopback_url(&web)) {
         return Err(CollabError::InvalidLink(
-            "collab web URL must use http:// or https://".to_owned(),
+            "collab web URL must use HTTPS except for explicit loopback".to_owned(),
         ));
     }
     if !web.username().is_empty()
@@ -344,11 +350,20 @@ fn parse_collab_link_inner(raw: &str, depth: u8) -> Result<CollabLink, CollabErr
             "collab links must not carry embedded userinfo".to_owned(),
         ));
     }
+    if parsed.scheme() == "http" && !is_explicit_loopback_url(&parsed) {
+        return Err(CollabError::InvalidLink(
+            "insecure browser links are permitted only for localhost or loopback".to_owned(),
+        ));
+    }
 
-    // Browser deep link: `https://web.example/#<inner-collab-link>`.
-    if matches!(parsed.scheme(), "http" | "https") && !parsed.path().contains("/r/") {
+
+    // Browser fragments are classified before relay `/r/` paths because viewer deployments may
+    // themselves live under a `/r/` prefix.
+    if matches!(parsed.scheme(), "http" | "https") {
         if let Some(fragment) = parsed.fragment() {
-            if !fragment.is_empty() {
+            let looks_like_inner =
+                fragment.contains("://") || split_room_and_secret(fragment).is_some();
+            if !fragment.is_empty() && looks_like_inner {
                 let next_depth = depth.checked_add(1).ok_or_else(|| {
                     CollabError::InvalidLink("collab link depth overflow".to_owned())
                 })?;
@@ -400,6 +415,16 @@ fn parse_collab_link_inner(raw: &str, depth: u8) -> Result<CollabLink, CollabErr
         write_token,
         auth,
     })
+}
+
+fn is_explicit_loopback_url(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 fn split_room_and_secret(compact: &str) -> Option<(&str, &str)> {

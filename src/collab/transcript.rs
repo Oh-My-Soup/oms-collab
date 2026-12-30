@@ -112,6 +112,7 @@ pub struct TranscriptPage {
 pub struct TranscriptPager {
     limits: TranscriptPageLimits,
     redactor: PayloadRedactor,
+    generation_identity: Option<String>,
 }
 
 impl TranscriptPager {
@@ -120,6 +121,7 @@ impl TranscriptPager {
         Self {
             limits: TranscriptPageLimits::default(),
             redactor,
+            generation_identity: None,
         }
     }
 
@@ -132,7 +134,14 @@ impl TranscriptPager {
                 limits.max_scan_bytes,
             ),
             redactor,
+            generation_identity: None,
         }
+    }
+
+    /// Bind generation tags to an owner-supplied rewrite identity (inode/version/rotation ID).
+    pub fn with_generation_identity(mut self, identity: impl Into<String>) -> Self {
+        self.generation_identity = Some(identity.into());
+        self
     }
 
     /// Borrow the active page limits.
@@ -184,7 +193,8 @@ impl TranscriptPager {
         file_size: u64,
         cursor: TranscriptCursor,
     ) -> Result<TranscriptPage, CollabError> {
-        let generation = compute_generation_tag(reader, file_size)?;
+        let generation =
+            compute_generation_tag(reader, file_size, self.generation_identity.as_deref())?;
 
         let raw_page = match cursor {
             TranscriptCursor::Tail => self.read_tail(reader, file_size)?,
@@ -205,14 +215,24 @@ impl TranscriptPager {
             }
         };
 
-        let bounded_page = self.enforce_selected_line_limits(raw_page);
+        let original_spans = line_spans(&raw_page);
+        let bounded_page = self.enforce_selected_line_limits(raw_page)?;
         // Parse and redact complete JSONL records before returning text for encryption. This
         // catches credentials hidden behind JSON escapes while preserving untouched raw records.
         let scrubbed = self.redactor.redact_jsonl_records(&bounded_page.text)?;
+        let backwards = matches!(cursor, TranscriptCursor::Tail | TranscriptCursor::Before { .. });
+        let (text, start_byte, end_byte) = fit_page_output(
+            scrubbed.value,
+            &original_spans,
+            backwards,
+            self.limits.page_bytes,
+            bounded_page.start_byte,
+            bounded_page.end_byte,
+        )?;
         Ok(TranscriptPage {
-            text: scrubbed.value,
-            start_byte: bounded_page.start_byte,
-            end_byte: bounded_page.end_byte,
+            text,
+            start_byte,
+            end_byte,
             file_size,
             generation,
             omitted_oversized_line: bounded_page.omitted_oversized_line,
@@ -420,9 +440,9 @@ impl TranscriptPager {
         self.read_after(reader, file_size, start)
     }
 
-    fn enforce_selected_line_limits(&self, raw_page: RawPage) -> RawPage {
+    fn enforce_selected_line_limits(&self, raw_page: RawPage) -> Result<RawPage, CollabError> {
         if raw_page.text.is_empty() || raw_page.omitted_oversized_line {
-            return raw_page;
+            return Ok(raw_page);
         }
         let mut text = String::with_capacity(raw_page.text.len());
         let mut raw_offset = raw_page.start_byte;
@@ -430,27 +450,24 @@ impl TranscriptPager {
         for line in raw_page.text.split_inclusive('\n') {
             let line_bytes = line.len();
             if line_bytes > self.limits.max_line_bytes {
-                let placeholder = serde_json::json!({
-                    "type": "custom_message",
-                    "id": format!("omitted-{raw_offset}"),
-                    "customType": COLLAB_ENTRY_OMITTED_TYPE,
-                    "display": true,
-                    "content": format!("[transcript entry, {line_bytes} bytes omitted for collab session: too large to send]"),
-                });
-                text.push_str(&placeholder.to_string());
-                text.push('\n');
+                let _ = self.redactor.redact_str(line)?;
+                text.push_str(&omitted_line_placeholder(
+                    raw_offset,
+                    u64::try_from(line_bytes).unwrap_or(u64::MAX),
+                    self.limits.page_bytes,
+                ));
                 omitted_oversized_line = true;
             } else {
                 text.push_str(line);
             }
             raw_offset = raw_offset.saturating_add(u64::try_from(line_bytes).unwrap_or(u64::MAX));
         }
-        RawPage {
+        Ok(RawPage {
             text,
             start_byte: raw_page.start_byte,
             end_byte: raw_page.end_byte,
             omitted_oversized_line,
-        }
+        })
     }
 
     fn single_line_page<R: Read + Seek>(
@@ -470,16 +487,10 @@ impl TranscriptPager {
                 omitted_oversized_line: false,
             });
         }
-
-        let placeholder = serde_json::json!({
-            "type": "custom_message",
-            "id": format!("omitted-{start}"),
-            "customType": COLLAB_ENTRY_OMITTED_TYPE,
-            "display": true,
-            "content": format!("[transcript entry, {len_u64} bytes omitted for collab session: too large to send]"),
-        });
+        let original = read_scanned_range(reader, start, end, self.limits.max_scan_bytes)?;
+        let _ = self.redactor.redact_bytes(&original)?;
         Ok(RawPage {
-            text: format!("{placeholder}\n"),
+            text: omitted_line_placeholder(start, len_u64, self.limits.page_bytes),
             start_byte: start,
             end_byte: end,
             omitted_oversized_line: true,
@@ -503,6 +514,119 @@ impl RawPage {
             omitted_oversized_line: false,
         }
     }
+}
+
+fn omitted_line_placeholder(start: u64, len: u64, budget: usize) -> String {
+    let verbose = serde_json::json!({
+        "type": "custom_message",
+        "id": format!("omitted-{start}"),
+        "customType": COLLAB_ENTRY_OMITTED_TYPE,
+        "display": true,
+        "content": format!("[transcript entry, {len} bytes omitted for collab session: too large to send]"),
+    });
+    let verbose = format!("{verbose}\n");
+    if verbose.len() <= budget {
+        return verbose;
+    }
+    format!("{{\"customType\":\"{COLLAB_ENTRY_OMITTED_TYPE}\"}}\n")
+}
+
+fn line_spans(page: &RawPage) -> Vec<(u64, u64)> {
+    let mut spans = Vec::new();
+    let mut start = page.start_byte;
+    for line in page.text.split_inclusive('\n') {
+        let end = start.saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
+        spans.push((start, end));
+        start = end;
+    }
+    spans
+}
+
+fn fit_page_output(
+    text: String,
+    spans: &[(u64, u64)],
+    backwards: bool,
+    budget: usize,
+    original_start: u64,
+    original_end: u64,
+) -> Result<(String, u64, u64), CollabError> {
+    if text.len() <= budget {
+        return Ok((text, original_start, original_end));
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if lines.len() != spans.len() {
+        return Err(CollabError::RedactionFailed(
+            "redaction changed transcript line count before page-budget continuation".to_owned(),
+        ));
+    }
+    if backwards {
+        let mut used = 0_usize;
+        let mut first = lines.len();
+        for index in (0..lines.len()).rev() {
+            let next = used.saturating_add(lines[index].len());
+            if next > budget {
+                break;
+            }
+            used = next;
+            first = index;
+        }
+        if first == lines.len() {
+            return Err(CollabError::FrameTooLarge {
+                actual_bytes: lines.last().map_or(0, |line| line.len()),
+                limit_bytes: budget,
+            });
+        }
+        let start = spans.get(first).map_or(original_start, |span| span.0);
+        Ok((lines[first..].concat(), start, original_end))
+    } else {
+        let mut used = 0_usize;
+        let mut count = 0_usize;
+        for line in &lines {
+            let next = used.saturating_add(line.len());
+            if next > budget {
+                break;
+            }
+            used = next;
+            count = count.saturating_add(1);
+        }
+        if count == 0 {
+            return Err(CollabError::FrameTooLarge {
+                actual_bytes: lines.first().map_or(0, |line| line.len()),
+                limit_bytes: budget,
+            });
+        }
+        let end = spans
+            .get(count.saturating_sub(1))
+            .map_or(original_end, |span| span.1);
+        Ok((lines[..count].concat(), original_start, end))
+    }
+}
+
+fn read_scanned_range<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+    max_scan_bytes: u64,
+) -> Result<Vec<u8>, CollabError> {
+    let len_u64 = end.saturating_sub(start);
+    if len_u64 > max_scan_bytes {
+        return Err(CollabError::FrameTooLarge {
+            actual_bytes: usize::try_from(len_u64).unwrap_or(usize::MAX),
+            limit_bytes: usize::try_from(max_scan_bytes).unwrap_or(usize::MAX),
+        });
+    }
+    let len = usize::try_from(len_u64).map_err(|_| CollabError::FrameTooLarge {
+        actual_bytes: usize::MAX,
+        limit_bytes: usize::try_from(max_scan_bytes).unwrap_or(usize::MAX),
+    })?;
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|err| CollabError::storage(format!("transcript seek failed: {err}")))?;
+    let mut bytes = vec![0; len];
+    reader
+        .read_exact(&mut bytes)
+        .map_err(|err| CollabError::storage(format!("transcript inspection failed: {err}")))?;
+    Ok(bytes)
 }
 
 fn read_exact_range<R: Read + Seek>(
@@ -586,11 +710,18 @@ fn first_newline_from<R: Read + Seek>(
 fn compute_generation_tag<R: Read + Seek>(
     reader: &mut R,
     file_size: u64,
+    owner_identity: Option<&str>,
 ) -> Result<String, CollabError> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let head_len = file_size.min(u64::try_from(GENERATION_HEAD_BYTES).unwrap_or(256));
     let head = read_exact_range(reader, 0, head_len)?;
-    let digest = Sha256::digest(&head);
+    let mut hasher = Sha256::new();
+    if let Some(identity) = owner_identity {
+        hasher.update(identity.as_bytes());
+        hasher.update([0]);
+    }
+    hasher.update(&head);
+    let digest = hasher.finalize();
     let mut hex = String::with_capacity(16);
     for &byte in digest.get(..8).unwrap_or(&[]) {
         let high = usize::from(byte >> 4);

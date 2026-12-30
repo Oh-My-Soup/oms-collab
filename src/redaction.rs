@@ -163,12 +163,7 @@ impl PayloadRedactor {
             });
         }
 
-        let explicit = self.compiled_explicit_rules();
-        let mut current = if explicit.is_empty() {
-            input.to_vec()
-        } else {
-            redact_multi_whole_exec(&explicit, input).map_err(map_kernel_error)?
-        };
+        let mut current = self.redact_explicit_merged(input);
         let mut any_redacted = current.as_slice() != input;
 
         if self.detect_builtin_patterns {
@@ -344,7 +339,15 @@ impl PayloadRedactor {
                     let scrubbed_key = self.redact_str(key)?;
                     let scrubbed_val = self.redact_json_recursive(val, next_depth)?;
                     any_redacted |= scrubbed_key.redacted || scrubbed_val.redacted;
-                    out_map.insert(scrubbed_key.value, scrubbed_val.value);
+                    if out_map
+                        .insert(scrubbed_key.value.clone(), scrubbed_val.value)
+                        .is_some()
+                    {
+                        return Err(CollabError::RedactionFailed(format!(
+                            "redaction caused duplicate JSON object key `{}`",
+                            scrubbed_key.value
+                        )));
+                    }
                 }
                 Ok(RedactionOutput {
                     value: Value::Object(out_map),
@@ -359,6 +362,46 @@ impl PayloadRedactor {
             .iter()
             .map(|rule| LiteralRule::new(rule.pattern.to_vec(), rule.replacement.clone()))
             .collect()
+    }
+
+    fn redact_explicit_merged(&self, input: &[u8]) -> Vec<u8> {
+        let mut intervals: Vec<Range<usize>> = Vec::new();
+        for rule in &self.explicit_rules {
+            let pattern = rule.pattern.as_slice();
+            let mut offset = 0;
+            while offset.saturating_add(pattern.len()) <= input.len() {
+                let Some(found) = find_subslice(input.get(offset..).unwrap_or(&[]), pattern) else {
+                    break;
+                };
+                let start = offset.saturating_add(found);
+                let end = start.saturating_add(pattern.len());
+                intervals.push(start..end);
+                offset = start.saturating_add(1);
+            }
+        }
+        if intervals.is_empty() {
+            return input.to_vec();
+        }
+        intervals.sort_by_key(|interval| interval.start);
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(intervals.len());
+        for interval in intervals {
+            if let Some(last) = merged.last_mut() {
+                if interval.start <= last.end {
+                    last.end = last.end.max(interval.end);
+                    continue;
+                }
+            }
+            merged.push(interval);
+        }
+        let mut output = Vec::with_capacity(input.len());
+        let mut cursor = 0;
+        for interval in merged {
+            output.extend_from_slice(input.get(cursor..interval.start).unwrap_or(&[]));
+            output.extend_from_slice(REDACTED_MARKER.as_bytes());
+            cursor = interval.end;
+        }
+        output.extend_from_slice(input.get(cursor..).unwrap_or(&[]));
+        output
     }
 }
 
@@ -457,6 +500,11 @@ impl RuleCollector {
             }
         }
 
+        let shared_chunk = chunks.iter().any(|chunk| {
+            self.rules
+                .iter()
+                .any(|existing| existing.pattern.as_slice() == *chunk)
+        });
         let mut new_chunks: Vec<&[u8]> = Vec::with_capacity(chunks.len());
         for chunk in chunks {
             let already_present = self
@@ -469,7 +517,14 @@ impl RuleCollector {
             }
         }
         if self.rules.len().saturating_add(new_chunks.len()) > self.max_rules {
-            self.more_detected = true;
+            if shared_chunk {
+                self.fatal_error = Some(CollabError::RedactionFailed(
+                    "multi-chunk secret overlaps admitted rules without capacity for its complete span"
+                        .to_owned(),
+                ));
+            } else {
+                self.more_detected = true;
+            }
             return;
         }
         for chunk in new_chunks {
@@ -527,30 +582,43 @@ fn scan_pem_private_keys(input: &[u8], collector: &mut RuleCollector) {
         let Some(rel_begin) = find_subslice(input.get(pos..).unwrap_or(&[]), BEGIN_PREFIX) else {
             break;
         };
-        let Some(begin_idx) = pos.checked_add(rel_begin) else {
-            break;
-        };
+        let begin_idx = pos.saturating_add(rel_begin);
         let rest = input.get(begin_idx..).unwrap_or(&[]);
         let header_end_limit = rest.len().min(96);
-        let header_slice = rest.get(..header_end_limit).unwrap_or(&[]);
-        if find_subslice(header_slice, PRIVATE_KEY_MARKER).is_some() {
-            if let Some(rel_end_prefix) = find_subslice(rest, END_PREFIX) {
-                let after_end = rest.get(rel_end_prefix..).unwrap_or(&[]);
-                if let Some(rel_end_marker) = find_subslice(after_end, PRIVATE_KEY_MARKER) {
-                    if let Some(total_len) = rel_end_prefix
-                        .checked_add(rel_end_marker)
-                        .and_then(|val| val.checked_add(PRIVATE_KEY_MARKER.len()))
-                    {
-                        if let Some(pem_slice) = rest.get(..total_len) {
-                            collector.push_span(pem_slice);
-                        }
-                        pos = begin_idx.saturating_add(total_len);
-                        continue;
-                    }
-                }
-            }
+        if find_subslice(rest.get(..header_end_limit).unwrap_or(&[]), PRIVATE_KEY_MARKER).is_none()
+        {
+            pos = begin_idx.saturating_add(BEGIN_PREFIX.len());
+            continue;
         }
-        pos = begin_idx.saturating_add(BEGIN_PREFIX.len());
+
+        let mut end_cursor = begin_idx.saturating_add(BEGIN_PREFIX.len());
+        let mut matched_end = None;
+        while end_cursor < input.len() {
+            let Some(rel_end) =
+                find_subslice(input.get(end_cursor..).unwrap_or(&[]), END_PREFIX)
+            else {
+                break;
+            };
+            let end_prefix = end_cursor.saturating_add(rel_end);
+            let after_end = input.get(end_prefix..).unwrap_or(&[]);
+            if let Some(rel_marker) = find_subslice(
+                after_end.get(..after_end.len().min(96)).unwrap_or(&[]),
+                PRIVATE_KEY_MARKER,
+            ) {
+                matched_end = end_prefix
+                    .checked_add(rel_marker)
+                    .and_then(|value| value.checked_add(PRIVATE_KEY_MARKER.len()));
+                break;
+            }
+            end_cursor = end_prefix.saturating_add(END_PREFIX.len());
+        }
+        let Some(end) = matched_end else {
+            break;
+        };
+        if let Some(pem_slice) = input.get(begin_idx..end) {
+            collector.push_span(pem_slice);
+        }
+        pos = end;
     }
 }
 
@@ -719,10 +787,11 @@ pub(crate) fn match_jwt_prefix(bytes: &[u8]) -> Option<usize> {
     Some(total)
 }
 
+#[derive(Debug, Clone)]
 pub(crate) struct ParsedUrlToken {
     pub(crate) len: usize,
     pub(crate) userinfo: Option<Range<usize>>,
-    path_and_query: Option<Range<usize>>,
+    pub(crate) path_and_query: Option<Range<usize>>,
     pub(crate) fragment: Option<Range<usize>>,
 }
 
@@ -783,6 +852,118 @@ pub(crate) fn parse_url_token(input: &[u8], start: usize) -> Option<ParsedUrlTok
     })
 }
 
+fn prefixed_token_ranges(input: &[u8], require_identifier_boundary: bool) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut pos = 0;
+    while pos < input.len() {
+        let rest = input.get(pos..).unwrap_or(&[]);
+        let prev_is_ident = require_identifier_boundary
+            && pos > 0
+            && is_ident_byte(input.get(pos.saturating_sub(1)).copied().unwrap_or(b' '));
+        let mut matched = false;
+        if !prev_is_ident {
+            for (prefix, min_total_len) in PREFIXED_TOKEN_PATTERNS {
+                if rest.starts_with(prefix) {
+                    let len = rest.iter().take_while(|byte| is_token_byte(**byte)).count();
+                    if len >= *min_total_len {
+                        ranges.push(pos..pos.saturating_add(len));
+                        pos = pos.saturating_add(len);
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !matched {
+            pos = pos.saturating_add(1);
+        }
+    }
+    ranges
+}
+
+fn percent_decoded_ranges(input: &[u8]) -> (Vec<u8>, Vec<Range<usize>>) {
+    let mut decoded = Vec::with_capacity(input.len());
+    let mut mapping = Vec::with_capacity(input.len());
+    let mut pos = 0;
+    while pos < input.len() {
+        if input.get(pos) == Some(&b'%') {
+            if let (Some(high), Some(low)) = (
+                input.get(pos.saturating_add(1)).and_then(|byte| hex_value(*byte)),
+                input.get(pos.saturating_add(2)).and_then(|byte| hex_value(*byte)),
+            ) {
+                decoded.push((high << 4) | low);
+                mapping.push(pos..pos.saturating_add(3));
+                pos = pos.saturating_add(3);
+                continue;
+            }
+        }
+        decoded.push(*input.get(pos).unwrap_or(&0));
+        mapping.push(pos..pos.saturating_add(1));
+        pos = pos.saturating_add(1);
+    }
+    (decoded, mapping)
+}
+
+const fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn component_sensitive_ranges(component: &[u8]) -> Vec<Range<usize>> {
+    let mut ranges = prefixed_token_ranges(component, false);
+    let (decoded, mapping) = percent_decoded_ranges(component);
+    for decoded_range in prefixed_token_ranges(&decoded, false) {
+        if let (Some(first), Some(last)) = (
+            mapping.get(decoded_range.start),
+            mapping.get(decoded_range.end.saturating_sub(1)),
+        ) {
+            ranges.push(first.start..last.end);
+        }
+    }
+    ranges.sort_by_key(|range| range.start);
+    ranges.dedup_by(|left, right| left.start == right.start && left.end == right.end);
+    ranges
+}
+
+pub(crate) fn parsed_url_sensitive_ranges(
+    token: &[u8],
+    parsed: &ParsedUrlToken,
+) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    if let Some(userinfo) = &parsed.userinfo {
+        ranges.push(userinfo.clone());
+    }
+    if let Some(component) = &parsed.path_and_query {
+        if let Some(bytes) = token.get(component.clone()) {
+            for range in component_sensitive_ranges(bytes) {
+                ranges.push(
+                    component.start.saturating_add(range.start)
+                        ..component.start.saturating_add(range.end),
+                );
+            }
+        }
+    }
+    if let Some(fragment) = &parsed.fragment {
+        ranges.push(fragment.clone());
+    }
+    ranges.sort_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = merged.last_mut() {
+            if range.start <= last.end {
+                last.end = last.end.max(range.end);
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    merged
+}
+
 fn scan_url_credentials_and_fragments(input: &[u8], collector: &mut RuleCollector) {
     let mut pos: usize = 0;
     while pos < input.len() {
@@ -793,19 +974,9 @@ fn scan_url_credentials_and_fragments(input: &[u8], collector: &mut RuleCollecto
         let token = input
             .get(pos..pos.saturating_add(parsed.len))
             .unwrap_or(&[]);
-        if let Some(range) = parsed.userinfo {
-            if let Some(userinfo) = token.get(range) {
-                collector.push_span(userinfo);
-            }
-        }
-        if let Some(range) = parsed.path_and_query {
-            if let Some(path_and_query) = token.get(range) {
-                scan_url_component_tokens(path_and_query, collector);
-            }
-        }
-        if let Some(range) = parsed.fragment {
-            if let Some(fragment) = token.get(range) {
-                collector.push_span(fragment);
+        for range in parsed_url_sensitive_ranges(token, &parsed) {
+            if let Some(secret) = token.get(range) {
+                collector.push_span(secret);
             }
         }
         pos = pos.saturating_add(parsed.len);

@@ -341,11 +341,8 @@ pub fn shrink_replicated_entry(entry: &CollabEntry) -> Result<(CollabEntry, bool
     }
 
     let placeholder = CollabEntry {
-        id: truncate_utf8_bytes(&entry.id, 128),
-        parent_id: entry
-            .parent_id
-            .as_deref()
-            .map(|parent| truncate_utf8_bytes(parent, 128)),
+        id: entry.id.clone(),
+        parent_id: entry.parent_id.clone(),
         entry_type: COLLAB_ENTRY_OMITTED_TYPE.to_owned(),
         timestamp_unix_ms: entry.timestamp_unix_ms,
         content: format!(
@@ -354,7 +351,14 @@ pub fn shrink_replicated_entry(entry: &CollabEntry) -> Result<(CollabEntry, bool
         ),
         metadata: None,
     };
-    Ok((placeholder, true))
+    if serialized_wire_forms_fit(&placeholder, MAX_REPLICATED_PAYLOAD_BYTES)? {
+        Ok((placeholder, true))
+    } else {
+        Err(CollabError::FrameTooLarge {
+            actual_bytes: serialized_wire_form_max_bytes(&placeholder)?,
+            limit_bytes: MAX_REPLICATED_PAYLOAD_BYTES,
+        })
+    }
 }
 
 fn serialized_wire_forms_fit(entry: &CollabEntry, limit: usize) -> Result<bool, CollabError> {
@@ -370,6 +374,24 @@ fn serialized_wire_forms_fit(entry: &CollabEntry, limit: usize) -> Result<bool, 
         is_final: true,
     });
     serialized_fits(&snapshot, limit)
+}
+
+fn serialized_wire_form_max_bytes(entry: &CollabEntry) -> Result<usize, CollabError> {
+    let live = CollabFrame::Host(HostCollabFrame::Entry {
+        entry: entry.clone(),
+    });
+    let snapshot = CollabFrame::Host(HostCollabFrame::SnapshotChunk {
+        chunk_index: u32::MAX,
+        entries: vec![entry.clone()],
+        is_final: true,
+    });
+    let live_len = serde_json::to_vec(&live)
+        .map_err(|err| CollabError::Protocol(format!("failed to serialize collab frame: {err}")))?
+        .len();
+    let snapshot_len = serde_json::to_vec(&snapshot)
+        .map_err(|err| CollabError::Protocol(format!("failed to serialize collab frame: {err}")))?
+        .len();
+    Ok(live_len.max(snapshot_len))
 }
 
 fn serialized_fits<T: Serialize>(value: &T, limit: usize) -> Result<bool, CollabError> {

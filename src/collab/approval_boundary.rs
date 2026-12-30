@@ -13,7 +13,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use oms_contracts::{ApprovalDecision, ApprovalRequest, HostUiRequest, HostUiResponse};
@@ -56,9 +59,9 @@ const FORBIDDEN_REMOTE_APPROVAL_COMMANDS: &[&str] = &[
 /// Host-local approval boundary enforcing `RFC-0001 R16` isolation for collaborative rooms.
 pub struct HostApprovalBoundary {
     trusted_channel: Arc<dyn TrustedApprovalChannel>,
-    active_approval_ids: BTreeSet<String>,
+    active_approval_ids: Arc<Mutex<BTreeSet<String>>>,
     guest_ui_requests: BTreeMap<String, HostUiRequest>,
-    resolved_approvals_count: u64,
+    resolved_approvals_count: Arc<AtomicU64>,
     blocked_remote_attempts: u64,
 }
 
@@ -66,9 +69,12 @@ impl fmt::Debug for HostApprovalBoundary {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("HostApprovalBoundary")
-            .field("active_approval_count", &self.active_approval_ids.len())
+            .field(
+                "active_approval_count",
+                &self.active_approval_ids.lock().map_or(0, |ids| ids.len()),
+            )
             .field("pending_guest_ui_count", &self.guest_ui_requests.len())
-            .field("resolved_approvals_count", &self.resolved_approvals_count)
+            .field("resolved_approvals_count", &self.resolved_approvals_count())
             .field("blocked_remote_attempts", &self.blocked_remote_attempts)
             .finish_non_exhaustive()
     }
@@ -79,16 +85,16 @@ impl HostApprovalBoundary {
     pub fn new(trusted_channel: Arc<dyn TrustedApprovalChannel>) -> Self {
         Self {
             trusted_channel,
-            active_approval_ids: BTreeSet::new(),
+            active_approval_ids: Arc::new(Mutex::new(BTreeSet::new())),
             guest_ui_requests: BTreeMap::new(),
-            resolved_approvals_count: 0,
+            resolved_approvals_count: Arc::new(AtomicU64::new(0)),
             blocked_remote_attempts: 0,
         }
     }
 
     /// Number of approvals resolved strictly via the local host [`TrustedApprovalChannel`].
-    pub const fn resolved_approvals_count(&self) -> u64 {
-        self.resolved_approvals_count
+    pub fn resolved_approvals_count(&self) -> u64 {
+        self.resolved_approvals_count.load(Ordering::Relaxed)
     }
 
     /// Number of blocked remote guest attempts to forge or resolve an approval.
@@ -101,15 +107,11 @@ impl HostApprovalBoundary {
         self.guest_ui_requests.len()
     }
 
-    /// Request a security capability approval strictly on the local host's
-    /// [`TrustedApprovalChannel`].
-    ///
-    /// The `approval_id` is reserved for the lifetime of the request so no concurrent remote
-    /// guest frame can spoof or collide with it. The request is never forwarded to guests.
-    pub async fn request_local_host_approval(
+    /// Reserve and detach a host-local approval wait from the mutable boundary borrow.
+    pub fn prepare_local_host_approval(
         &mut self,
         request: ApprovalRequest,
-    ) -> Result<ApprovalDecision, CollabError> {
+    ) -> Result<PreparedHostApproval, CollabError> {
         let approval_id = request.approval_id.trim().to_owned();
         if approval_id.is_empty() {
             return Err(CollabError::InvalidArgument(
@@ -121,19 +123,36 @@ impl HostApprovalBoundary {
                 "approval_id collides with an active non-security guest UI request".to_owned(),
             ));
         }
-        if self.active_approval_ids.len() >= MAX_ACTIVE_HOST_APPROVALS {
+        let mut active = self.active_approval_ids.lock().map_err(|_| {
+            CollabError::Protocol("active approval reservation lock poisoned".to_owned())
+        })?;
+        if active.contains(&approval_id) {
+            return Err(CollabError::ApprovalIsolationViolation(format!(
+                "approval_id `{approval_id}` is already reserved"
+            )));
+        }
+        if active.len() >= MAX_ACTIVE_HOST_APPROVALS {
             return Err(CollabError::CapacityExceeded(format!(
                 "active host approvals reached cap of {MAX_ACTIVE_HOST_APPROVALS}"
             )));
         }
+        active.insert(approval_id.clone());
+        drop(active);
+        Ok(PreparedHostApproval {
+            trusted_channel: self.trusted_channel.clone(),
+            active_approval_ids: self.active_approval_ids.clone(),
+            resolved_approvals_count: self.resolved_approvals_count.clone(),
+            approval_id,
+            request: Some(request),
+        })
+    }
 
-        self.active_approval_ids.insert(approval_id.clone());
-        let outcome = self.trusted_channel.request_approval(request).await;
-        self.active_approval_ids.remove(&approval_id);
-
-        let decision = outcome.map_err(|err| CollabError::transport_denied(err.to_string()))?;
-        self.resolved_approvals_count = self.resolved_approvals_count.saturating_add(1);
-        Ok(decision)
+    /// Request a security capability approval strictly on the local host channel.
+    pub async fn request_local_host_approval(
+        &mut self,
+        request: ApprovalRequest,
+    ) -> Result<ApprovalDecision, CollabError> {
+        self.prepare_local_host_approval(request)?.wait().await
     }
 
     /// Register a non-security [`HostUiRequest`] that may be mirrored to [`CollabRole::Control`]
@@ -182,20 +201,23 @@ impl HostApprovalBoundary {
                 "approval_id must not be empty".to_owned(),
             ));
         }
-        if self.active_approval_ids.len() >= MAX_ACTIVE_HOST_APPROVALS
-            && !self.active_approval_ids.contains(&id)
-        {
+        let mut active = self.active_approval_ids.lock().map_err(|_| {
+            CollabError::Protocol("active approval reservation lock poisoned".to_owned())
+        })?;
+        if active.len() >= MAX_ACTIVE_HOST_APPROVALS && !active.contains(&id) {
             return Err(CollabError::CapacityExceeded(format!(
                 "active host approvals reached cap of {MAX_ACTIVE_HOST_APPROVALS}"
             )));
         }
-        self.active_approval_ids.insert(id);
+        active.insert(id);
         Ok(())
     }
 
     /// Release an externally managed active local approval ID once settled on the host.
     pub fn clear_local_approval_active(&mut self, approval_id: &str) {
-        self.active_approval_ids.remove(approval_id);
+        if let Ok(mut active) = self.active_approval_ids.lock() {
+            active.remove(approval_id);
+        }
     }
 
     /// Inspect and validate an inbound remote guest frame against `RFC-0001 R16` and role rules.
@@ -264,13 +286,49 @@ impl HostApprovalBoundary {
     }
 
     fn is_reserved_or_active_approval_id(&self, request_id: &str) -> bool {
-        if self.active_approval_ids.contains(request_id) {
+        if self
+            .active_approval_ids
+            .lock()
+            .is_ok_and(|active| active.contains(request_id))
+        {
             return true;
         }
         let lower = request_id.trim().to_ascii_lowercase();
         RESERVED_APPROVAL_ID_PREFIXES
             .iter()
             .any(|prefix| lower.starts_with(prefix))
+    }
+}
+
+/// Cancellation-safe detached host approval reservation.
+pub struct PreparedHostApproval {
+    trusted_channel: Arc<dyn TrustedApprovalChannel>,
+    active_approval_ids: Arc<Mutex<BTreeSet<String>>>,
+    resolved_approvals_count: Arc<AtomicU64>,
+    approval_id: String,
+    request: Option<ApprovalRequest>,
+}
+
+impl PreparedHostApproval {
+    /// Await the trusted host decision without borrowing [`HostApprovalBoundary`] or the host.
+    pub async fn wait(mut self) -> Result<ApprovalDecision, CollabError> {
+        let request = self.request.take().ok_or_else(|| {
+            CollabError::Protocol("prepared host approval request already consumed".to_owned())
+        })?;
+        let outcome = self.trusted_channel.request_approval(request).await;
+        if outcome.is_ok() {
+            self.resolved_approvals_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        outcome.map_err(|err| CollabError::transport_denied(err.to_string()))
+    }
+}
+
+impl Drop for PreparedHostApproval {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active_approval_ids.lock() {
+            active.remove(&self.approval_id);
+        }
     }
 }
 

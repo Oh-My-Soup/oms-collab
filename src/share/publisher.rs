@@ -9,7 +9,7 @@
 //!   supporting both the 1 MiB share relay and 5 MiB secret GitHub Gists (authenticated via opaque
 //!   [`SecretHandleId`]).
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{collections::BTreeMap, fmt, net::IpAddr, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use oms_contracts::{CredentialScope, SecretHandleId};
@@ -75,9 +75,11 @@ impl ShareLink {
     /// Construct a validated [`ShareLink`], refusing userinfo, query strings, or fragments on
     /// `viewer_base_url` and rejecting malformed `share_id`s.
     pub fn new(viewer_base_url: Url, share_id: String, key: ShareKey) -> Result<Self, CollabError> {
-        if !matches!(viewer_base_url.scheme(), "https" | "http") {
+        if viewer_base_url.scheme() != "https"
+            && !(viewer_base_url.scheme() == "http" && is_explicit_loopback_url(&viewer_base_url))
+        {
             return Err(CollabError::InvalidLink(
-                "share viewer base URL must use https:// or http://".to_owned(),
+                "share viewer base URL must use HTTPS except for explicit loopback".to_owned(),
             ));
         }
         if !viewer_base_url.username().is_empty()
@@ -164,6 +166,16 @@ impl ShareLink {
             key_b64.as_str()
         ))
     }
+}
+
+fn is_explicit_loopback_url(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 /// Destination backend selected for [`SharePublisher::publish`].
