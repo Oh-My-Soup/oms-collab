@@ -419,8 +419,7 @@ fn url_userinfo_and_fragments_redact_without_losing_safe_ipv6_url_components() {
     assert!(!diagnostic.contains("alice:password123"));
     assert!(!diagnostic.contains("FragmentSecret0123456789"));
     assert!(
-        diagnostic
-            .contains("https://[REDACTED]@[2606:2800:220:1::1]:8443/path?q=safe#[REDACTED]")
+        diagnostic.contains("https://[REDACTED]@[2606:2800:220:1::1]:8443/path?q=safe#[REDACTED]")
     );
 }
 

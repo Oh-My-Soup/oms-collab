@@ -14,9 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{CollabError, truncate_utf8_bytes},
-    share::cipher::{
-        DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES, SHARE_SEAL_OVERHEAD_BYTES, gzip_bytes,
-    },
+    share::cipher::{DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES, SHARE_SEAL_OVERHEAD_BYTES, gzip_bytes},
 };
 
 /// Hard sealed blob ceiling for the share relay server (`1 MiB`, `CS-37`).

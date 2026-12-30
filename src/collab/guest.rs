@@ -719,9 +719,7 @@ mod tests {
     use crate::collab::{
         crypto::{CollabRoomKey, CollabWriteToken},
         identity::CollabInviteId,
-        link::{
-            CollabLinkAuth, format_authenticated_collab_link, parse_collab_link,
-        },
+        link::{CollabLinkAuth, format_authenticated_collab_link, parse_collab_link},
     };
 
     fn snapshot_entry(id: &str) -> CollabEntry {

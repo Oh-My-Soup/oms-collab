@@ -1362,8 +1362,7 @@ fn replicated_metadata_depth_is_bounded_before_full_live_and_snapshot_wire_seria
 #[test]
 fn transcript_jsonl_redacts_decoded_escaped_keys_and_values_without_changing_raw_offsets() {
     let unchanged = "{ \"id\": 1, \"message\": \"safe\" }\n";
-    let escaped =
-        r#"{"ghp_\u0030\u0031\u0032\u0033\u0034\u0035\u0036\u0037\u0038\u0039abcdef":"ghp_\u0061bcdef0123456789"}"#;
+    let escaped = r#"{"ghp_\u0030\u0031\u0032\u0033\u0034\u0035\u0036\u0037\u0038\u0039abcdef":"ghp_\u0061bcdef0123456789"}"#;
     let input = format!("{unchanged}{escaped}\n");
     let pager = TranscriptPager::new(PayloadRedactor::new());
     let page = pager
@@ -1396,10 +1395,7 @@ fn ipv6_custom_relay_browser_invites_roundtrip_with_bracketed_authority() {
         Some("2606:2800:220:1:248:1893:25c8:1946")
     );
     assert_eq!(parsed.relay_room_url.port(), Some(9443));
-    assert_eq!(
-        parsed.relay_room_url.path(),
-        format!("/prefix/r/{room_id}")
-    );
+    assert_eq!(parsed.relay_room_url.path(), format!("/prefix/r/{room_id}"));
     assert_eq!(parsed.room_key, key);
 }
 

@@ -357,10 +357,7 @@ pub fn shrink_replicated_entry(entry: &CollabEntry) -> Result<(CollabEntry, bool
     Ok((placeholder, true))
 }
 
-fn serialized_wire_forms_fit(
-    entry: &CollabEntry,
-    limit: usize,
-) -> Result<bool, CollabError> {
+fn serialized_wire_forms_fit(entry: &CollabEntry, limit: usize) -> Result<bool, CollabError> {
     let live = CollabFrame::Host(HostCollabFrame::Entry {
         entry: entry.clone(),
     });

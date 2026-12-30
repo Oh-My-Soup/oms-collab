@@ -686,7 +686,6 @@ pub(crate) fn match_jwt_prefix(bytes: &[u8]) -> Option<usize> {
     Some(total)
 }
 
-
 #[derive(Debug)]
 pub(crate) struct ParsedUrlToken {
     pub(crate) len: usize,

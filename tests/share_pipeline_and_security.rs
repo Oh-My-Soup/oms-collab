@@ -19,10 +19,10 @@ use oms_collab::{
     BLANK_IMAGE_DATA_URL, CollabError, DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES, GIST_MAX_SEALED_BYTES,
     GIST_SHARE_FILENAME, IMAGE_OMITTED_TEXT, MAX_GIST_CREATE_RESPONSE_BYTES,
     MAX_SHARE_PUBLISH_RESPONSE_BYTES, PayloadRedactor, RELAY_MAX_SEALED_BYTES, SHARE_IV_BYTES,
-    SHARE_SEAL_OVERHEAD_BYTES, ShareBudget, ShareCipher, ShareContentBlock, ShareEntry, ShareHeader,
-    ShareKey, ShareLink, SharePackager, SharePublishMethod, SharePublishTarget, SharePublisher,
-    SharePublisherConfig, ShareSnapshot, ShareSubSession, ShareToolSummary, SsrfGuard, SsrfPolicy,
-    SsrfViolationKind, StaticDnsResolver, trim_snapshot_for_budget,
+    SHARE_SEAL_OVERHEAD_BYTES, ShareBudget, ShareCipher, ShareContentBlock, ShareEntry,
+    ShareHeader, ShareKey, ShareLink, SharePackager, SharePublishMethod, SharePublishTarget,
+    SharePublisher, SharePublisherConfig, ShareSnapshot, ShareSubSession, ShareToolSummary,
+    SsrfGuard, SsrfPolicy, SsrfViolationKind, StaticDnsResolver, trim_snapshot_for_budget,
 };
 use oms_contracts::{
     HttpBrokerRequest, HttpBrokerResponse, RedirectPolicy, SecretHandleId, SessionId,
@@ -696,9 +696,7 @@ fn package_trims_compressible_decoded_payload_to_the_unpack_hard_limit() {
         DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES,
     )
     .unwrap();
-    assert!(
-        serde_json::to_vec(&restored).unwrap().len() <= DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES
-    );
+    assert!(serde_json::to_vec(&restored).unwrap().len() <= DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES);
 }
 
 #[tokio::test]

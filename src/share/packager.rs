@@ -19,8 +19,8 @@ use crate::{
             ShareSubSession, ShareToolSummary, ShareTrimReport, trim_snapshot_for_budget,
         },
         cipher::{
-            DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES, SHARE_SEAL_OVERHEAD_BYTES, ShareCipher,
-            ShareKey, gzip_bytes,
+            DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES, SHARE_SEAL_OVERHEAD_BYTES, ShareCipher, ShareKey,
+            gzip_bytes,
         },
     },
 };
