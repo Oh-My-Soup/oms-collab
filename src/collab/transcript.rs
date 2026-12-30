@@ -566,7 +566,8 @@ fn fit_page_output(
         let mut used = 0_usize;
         let mut first = lines.len();
         for index in (0..lines.len()).rev() {
-            let next = used.saturating_add(lines[index].len());
+            let line_len = lines.get(index).map_or(0, |line| line.len());
+            let next = used.saturating_add(line_len);
             if next > budget {
                 break;
             }
@@ -580,7 +581,10 @@ fn fit_page_output(
             });
         }
         let start = spans.get(first).map_or(original_start, |span| span.0);
-        Ok((lines[first..].concat(), start, original_end))
+        let selected = lines.get(first..).ok_or_else(|| {
+            CollabError::Protocol("invalid backward transcript page boundary".to_owned())
+        })?;
+        Ok((selected.concat(), start, original_end))
     } else {
         let mut used = 0_usize;
         let mut count = 0_usize;
@@ -601,7 +605,10 @@ fn fit_page_output(
         let end = spans
             .get(count.saturating_sub(1))
             .map_or(original_end, |span| span.1);
-        Ok((lines[..count].concat(), original_start, end))
+        let selected = lines.get(..count).ok_or_else(|| {
+            CollabError::Protocol("invalid forward transcript page boundary".to_owned())
+        })?;
+        Ok((selected.concat(), original_start, end))
     }
 }
 

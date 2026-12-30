@@ -70,7 +70,11 @@ impl CollabHost {
         opaque.push_str("redacted-id-");
         for byte in digest.iter().take(16) {
             use std::fmt::Write as _;
-            let _ = write!(opaque, "{byte:02x}");
+            if write!(opaque, "{byte:02x}").is_err() {
+                return Err(CollabError::Protocol(
+                    "failed to format redacted entry identity".to_owned(),
+                ));
+            }
         }
         Ok(opaque)
     }
