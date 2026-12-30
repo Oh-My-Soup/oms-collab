@@ -1392,7 +1392,7 @@ fn ipv6_custom_relay_browser_invites_roundtrip_with_bracketed_authority() {
     let parsed = parse_collab_link(&url).unwrap();
     assert_eq!(
         parsed.relay_room_url.host_str(),
-        Some("2606:2800:220:1:248:1893:25c8:1946")
+        Some("[2606:2800:220:1:248:1893:25c8:1946]")
     );
     assert_eq!(parsed.relay_room_url.port(), Some(9443));
     assert_eq!(parsed.relay_room_url.path(), format!("/prefix/r/{room_id}"));
