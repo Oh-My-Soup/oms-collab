@@ -368,7 +368,7 @@ impl PayloadRedactor {
         let mut intervals: Vec<Range<usize>> = Vec::new();
         for rule in &self.explicit_rules {
             let pattern = rule.pattern.as_slice();
-            let mut offset = 0;
+            let mut offset: usize = 0;
             while offset.saturating_add(pattern.len()) <= input.len() {
                 let Some(found) = find_subslice(input.get(offset..).unwrap_or(&[]), pattern) else {
                     break;
