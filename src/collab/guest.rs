@@ -112,6 +112,12 @@ struct ReplicaSnapshotDocument<'a> {
     entries: &'a [CollabEntry],
 }
 
+struct PendingSnapshotAck {
+    chunks_received: u32,
+    cipher_before: CollabEnvelopeCipher,
+    delivery: RelayEnvelopeDelivery,
+}
+
 /// Remote collaborative session guest maintaining a verified encrypted replica.
 pub struct CollabGuest {
     link: CollabLink,
@@ -129,6 +135,7 @@ pub struct CollabGuest {
     pending_entries: Vec<CollabEntry>,
     held_frames: VecDeque<HostCollabFrame>,
     outbound_queue: VecDeque<RelayEnvelopeDelivery>,
+    pending_snapshot_ack: Option<PendingSnapshotAck>,
 }
 
 impl fmt::Debug for CollabGuest {
@@ -205,6 +212,7 @@ impl CollabGuest {
             pending_entries: Vec::new(),
             held_frames: VecDeque::new(),
             outbound_queue: VecDeque::new(),
+            pending_snapshot_ack: None,
         };
 
         let write_token = guest
@@ -384,7 +392,12 @@ impl CollabGuest {
     /// Drain all queued outbound sealed guest envelopes (each addressed strictly to
     /// [`crate::collab::RelayDeliveryTarget::Host`]).
     pub fn drain_outbound(&mut self) -> Vec<RelayEnvelopeDelivery> {
-        self.outbound_queue.drain(..).collect()
+        let mut drained = Vec::with_capacity(self.queued_outbound_len());
+        if let Some(ack) = self.pending_snapshot_ack.take() {
+            drained.push(ack.delivery);
+        }
+        drained.extend(self.outbound_queue.drain(..));
+        drained
     }
 
     /// Atomically persist the synchronized guest replica to an owner-private (`0600`) file via
@@ -525,10 +538,10 @@ impl CollabGuest {
                         "snapshot reached announced entry count before final chunk".to_owned(),
                     ));
                 }
-
-                self.enqueue_guest_frame(GuestCollabFrame::SnapshotAck {
-                    chunks_received: next_chunk_index,
-                })?;
+                if is_final {
+                    self.preflight_held_frames(new_total)?;
+                }
+                self.enqueue_snapshot_ack(next_chunk_index)?;
                 self.pending_entries.extend(entries);
 
                 if is_final {
@@ -540,7 +553,7 @@ impl CollabGuest {
                     }];
                     let held: Vec<HostCollabFrame> = self.held_frames.drain(..).collect();
                     for buffered in held {
-                        events.extend(self.apply_live_frame(buffered)?);
+                        events.extend(self.apply_prevalidated_live_frame(buffered));
                     }
                     Ok(events)
                 } else {
@@ -578,36 +591,67 @@ impl CollabGuest {
     }
 
     fn apply_live_frame(&mut self, frame: HostCollabFrame) -> Result<Vec<GuestEvent>, CollabError> {
+        self.preflight_live_frame(&frame, self.entries.len())?;
+        Ok(self.apply_prevalidated_live_frame(frame))
+    }
+
+    fn preflight_held_frames(&self, initial_entries: usize) -> Result<(), CollabError> {
+        let mut projected_entries = initial_entries;
+        for frame in &self.held_frames {
+            self.preflight_live_frame(frame, projected_entries)?;
+            if matches!(frame, HostCollabFrame::Entry { .. }) {
+                projected_entries = projected_entries.checked_add(1).ok_or_else(|| {
+                    CollabError::CapacityExceeded("guest replica entry count overflow".to_owned())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn preflight_live_frame(
+        &self,
+        frame: &HostCollabFrame,
+        current_entries: usize,
+    ) -> Result<(), CollabError> {
         match frame {
-            HostCollabFrame::Entry { entry } => {
-                if self.entries.len() >= MAX_SNAPSHOT_ENTRIES {
-                    return Err(CollabError::CapacityExceeded(format!(
-                        "guest replica exceeded cap of {MAX_SNAPSHOT_ENTRIES} entries"
-                    )));
-                }
-                self.entries.push(entry.clone());
-                Ok(vec![GuestEvent::EntryAppended(entry)])
-            }
-            HostCollabFrame::Event { event } => Ok(vec![GuestEvent::EngineEvent(event)]),
-            HostCollabFrame::State { state } => {
-                self.state = Some(state.clone());
-                Ok(vec![GuestEvent::StateUpdated(state)])
-            }
-            HostCollabFrame::UiRequest { request } => Ok(vec![GuestEvent::UiRequested(request)]),
-            HostCollabFrame::UiRequestEnd { request_id } => {
-                Ok(vec![GuestEvent::UiDismissed { request_id }])
-            }
-            HostCollabFrame::Notice { message } => Ok(vec![GuestEvent::Notice(message)]),
-            HostCollabFrame::Error { message } => Ok(vec![GuestEvent::HostError(message)]),
-            HostCollabFrame::Bye { reason } => {
-                self.phase = GuestSyncPhase::Closed;
-                Ok(vec![GuestEvent::RoomClosed { reason }])
+            HostCollabFrame::Entry { .. } if current_entries >= MAX_SNAPSHOT_ENTRIES => {
+                Err(CollabError::CapacityExceeded(format!(
+                    "guest replica exceeded cap of {MAX_SNAPSHOT_ENTRIES} entries"
+                )))
             }
             HostCollabFrame::Welcome { .. }
             | HostCollabFrame::SnapshotChunk { .. }
             | HostCollabFrame::Rekey { .. } => Err(CollabError::Protocol(
                 "unexpected welcome, rekey, or snapshot-chunk in live frame applier".to_owned(),
             )),
+            _ => Ok(()),
+        }
+    }
+
+    fn apply_prevalidated_live_frame(&mut self, frame: HostCollabFrame) -> Vec<GuestEvent> {
+        match frame {
+            HostCollabFrame::Entry { entry } => {
+                self.entries.push(entry.clone());
+                vec![GuestEvent::EntryAppended(entry)]
+            }
+            HostCollabFrame::Event { event } => vec![GuestEvent::EngineEvent(event)],
+            HostCollabFrame::State { state } => {
+                self.state = Some(state.clone());
+                vec![GuestEvent::StateUpdated(state)]
+            }
+            HostCollabFrame::UiRequest { request } => vec![GuestEvent::UiRequested(request)],
+            HostCollabFrame::UiRequestEnd { request_id } => {
+                vec![GuestEvent::UiDismissed { request_id }]
+            }
+            HostCollabFrame::Notice { message } => vec![GuestEvent::Notice(message)],
+            HostCollabFrame::Error { message } => vec![GuestEvent::HostError(message)],
+            HostCollabFrame::Bye { reason } => {
+                self.phase = GuestSyncPhase::Closed;
+                vec![GuestEvent::RoomClosed { reason }]
+            }
+            HostCollabFrame::Welcome { .. }
+            | HostCollabFrame::SnapshotChunk { .. }
+            | HostCollabFrame::Rekey { .. } => Vec::new(),
         }
     }
 
@@ -625,12 +669,61 @@ impl CollabGuest {
         Ok(())
     }
 
+    fn queued_outbound_len(&self) -> usize {
+        self.outbound_queue
+            .len()
+            .saturating_add(usize::from(self.pending_snapshot_ack.is_some()))
+    }
+
+    fn enqueue_snapshot_ack(&mut self, chunks_received: u32) -> Result<(), CollabError> {
+        if let Some(pending) = &self.pending_snapshot_ack {
+            if chunks_received <= pending.chunks_received {
+                return Err(CollabError::Protocol(format!(
+                    "snapshot ACK {chunks_received} did not advance past {}",
+                    pending.chunks_received
+                )));
+            }
+        } else if self.queued_outbound_len() >= self.config.max_outbound_queue {
+            return Err(CollabError::CapacityExceeded(format!(
+                "guest outbound queue reached cap of {}",
+                self.config.max_outbound_queue
+            )));
+        }
+
+        let cipher_before = self
+            .pending_snapshot_ack
+            .as_ref()
+            .map_or_else(|| self.g2h_cipher.clone(), |pending| pending.cipher_before.clone());
+        let mut next_cipher = cipher_before.clone();
+        let wire_frame = CollabFrame::Guest(GuestCollabFrame::SnapshotAck { chunks_received });
+        let plaintext = serde_json::to_vec(&wire_frame)
+            .map_err(|err| CollabError::Protocol(format!("serialize guest frame failed: {err}")))?;
+        let params = AuthenticatedSealParams {
+            channel: CollabEnvelopeChannel::GuestUnicast,
+            room_id: &self.link.room_id,
+            key_epoch: 0,
+            sender_peer_id: self.config.local_peer_id,
+            target_peer_id: HOST_PEER_ID,
+            handshake: None,
+        };
+        let envelope =
+            next_cipher.seal_signed_next(&params, &self.guest_signing_key, &plaintext)?;
+        let delivery = RelayEnvelopeDelivery::to_host(envelope);
+        self.g2h_cipher = next_cipher;
+        self.pending_snapshot_ack = Some(PendingSnapshotAck {
+            chunks_received,
+            cipher_before,
+            delivery,
+        });
+        Ok(())
+    }
+
     fn enqueue_hello_frame(
         &mut self,
         handshake: CollabHandshakeHeader,
         guest_frame: GuestCollabFrame,
     ) -> Result<(), CollabError> {
-        if self.outbound_queue.len() >= self.config.max_outbound_queue {
+        if self.queued_outbound_len() >= self.config.max_outbound_queue {
             return Err(CollabError::CapacityExceeded(format!(
                 "guest outbound queue reached cap of {}",
                 self.config.max_outbound_queue
@@ -656,7 +749,7 @@ impl CollabGuest {
     }
 
     fn enqueue_guest_frame(&mut self, guest_frame: GuestCollabFrame) -> Result<(), CollabError> {
-        if self.outbound_queue.len() >= self.config.max_outbound_queue {
+        if self.queued_outbound_len() >= self.config.max_outbound_queue {
             return Err(CollabError::CapacityExceeded(format!(
                 "guest outbound queue reached cap of {}",
                 self.config.max_outbound_queue
@@ -863,5 +956,78 @@ mod tests {
             events.as_slice(),
             [GuestEvent::SnapshotReady { entry_count: 2, .. }]
         ));
+    }
+
+    #[test]
+    fn cumulative_snapshot_ack_coalesces_at_outbound_capacity_one() {
+        let mut guest = syncing_guest(2);
+        guest.config.max_outbound_queue = 1;
+        guest
+            .apply_host_frame(HostCollabFrame::SnapshotChunk {
+                chunk_index: 0,
+                entries: vec![snapshot_entry("one")],
+                is_final: false,
+            })
+            .unwrap();
+        assert_eq!(
+            guest
+                .pending_snapshot_ack
+                .as_ref()
+                .map(|ack| ack.chunks_received),
+            Some(1)
+        );
+        let events = guest
+            .apply_host_frame(HostCollabFrame::SnapshotChunk {
+                chunk_index: 1,
+                entries: vec![snapshot_entry("two")],
+                is_final: true,
+            })
+            .unwrap();
+        assert_eq!(guest.phase(), GuestSyncPhase::Live);
+        assert_eq!(
+            guest
+                .pending_snapshot_ack
+                .as_ref()
+                .map(|ack| ack.chunks_received),
+            Some(2)
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [GuestEvent::SnapshotReady { entry_count: 2, .. }]
+        ));
+        assert_eq!(guest.drain_outbound().len(), 1);
+    }
+
+    #[test]
+    fn final_snapshot_preflights_held_frames_before_ack_or_replica_commit() {
+        let expected_entries = u32::try_from(MAX_SNAPSHOT_ENTRIES).unwrap();
+        let mut guest = syncing_guest(expected_entries);
+        guest.pending_entries =
+            vec![snapshot_entry("pending"); MAX_SNAPSHOT_ENTRIES.saturating_sub(1)];
+        guest
+            .held_frames
+            .push_back(HostCollabFrame::Entry {
+                entry: snapshot_entry("held"),
+            });
+
+        assert!(matches!(
+            guest.apply_host_frame(HostCollabFrame::SnapshotChunk {
+                chunk_index: 0,
+                entries: vec![snapshot_entry("final")],
+                is_final: true,
+            }),
+            Err(CollabError::CapacityExceeded(_))
+        ));
+        assert_eq!(
+            guest.phase(),
+            GuestSyncPhase::SyncingSnapshot {
+                expected_entries,
+                next_chunk_index: 0,
+            }
+        );
+        assert_eq!(guest.pending_entries.len(), MAX_SNAPSHOT_ENTRIES - 1);
+        assert!(guest.entries.is_empty());
+        assert!(guest.pending_snapshot_ack.is_none());
+        assert_eq!(guest.held_frames.len(), 1);
     }
 }

@@ -447,3 +447,20 @@ fn oversized_pem_chunk_rules_are_reserved_atomically_at_rule_capacity() {
     assert!(!output.value.contains("large-start-"));
     assert!(!output.value.contains("-large-end"));
 }
+
+#[test]
+fn url_path_and_query_scan_known_tokens_without_weakening_structural_redaction() {
+    let path_token = "ghp_0123456789abcdef012345";
+    let query_token = "sk-proj-0123456789abcdefghij";
+    let raw = format!(
+        "https://alice:password123@example.test/prefix{path_token}?namesuffix{query_token}#FragmentSecret0123456789"
+    );
+    let output = PayloadRedactor::new().redact_str(&raw).unwrap();
+    assert!(output.redacted);
+    assert!(!output.value.contains(path_token));
+    assert!(!output.value.contains(query_token));
+    assert!(!output.value.contains("alice:password123"));
+    assert!(!output.value.contains("FragmentSecret0123456789"));
+    assert!(output.value.starts_with("https://[REDACTED]@example.test/prefix"));
+    assert!(output.value.ends_with("#[REDACTED]"));
+}

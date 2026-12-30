@@ -205,16 +205,17 @@ impl TranscriptPager {
             }
         };
 
+        let bounded_page = self.enforce_selected_line_limits(raw_page);
         // Parse and redact complete JSONL records before returning text for encryption. This
         // catches credentials hidden behind JSON escapes while preserving untouched raw records.
-        let scrubbed = self.redactor.redact_jsonl_records(&raw_page.text)?;
+        let scrubbed = self.redactor.redact_jsonl_records(&bounded_page.text)?;
         Ok(TranscriptPage {
             text: scrubbed.value,
-            start_byte: raw_page.start_byte,
-            end_byte: raw_page.end_byte,
+            start_byte: bounded_page.start_byte,
+            end_byte: bounded_page.end_byte,
             file_size,
             generation,
-            omitted_oversized_line: raw_page.omitted_oversized_line,
+            omitted_oversized_line: bounded_page.omitted_oversized_line,
             redacted: scrubbed.redacted,
         })
     }
@@ -417,6 +418,39 @@ impl TranscriptPager {
             }
         }
         self.read_after(reader, file_size, start)
+    }
+
+    fn enforce_selected_line_limits(&self, raw_page: RawPage) -> RawPage {
+        if raw_page.text.is_empty() || raw_page.omitted_oversized_line {
+            return raw_page;
+        }
+        let mut text = String::with_capacity(raw_page.text.len());
+        let mut raw_offset = raw_page.start_byte;
+        let mut omitted_oversized_line = false;
+        for line in raw_page.text.split_inclusive('\n') {
+            let line_bytes = line.len();
+            if line_bytes > self.limits.max_line_bytes {
+                let placeholder = serde_json::json!({
+                    "type": "custom_message",
+                    "id": format!("omitted-{raw_offset}"),
+                    "customType": COLLAB_ENTRY_OMITTED_TYPE,
+                    "display": true,
+                    "content": format!("[transcript entry, {line_bytes} bytes omitted for collab session: too large to send]"),
+                });
+                text.push_str(&format!("{placeholder}\n"));
+                omitted_oversized_line = true;
+            } else {
+                text.push_str(line);
+            }
+            raw_offset =
+                raw_offset.saturating_add(u64::try_from(line_bytes).unwrap_or(u64::MAX));
+        }
+        RawPage {
+            text,
+            start_byte: raw_page.start_byte,
+            end_byte: raw_page.end_byte,
+            omitted_oversized_line,
+        }
     }
 
     fn single_line_page<R: Read + Seek>(

@@ -252,30 +252,39 @@ impl PayloadRedactor {
                 output.push_str(raw_record);
                 continue;
             }
-            if let Ok(value) = serde_json::from_str::<Value>(record) {
-                let scrubbed = self.redact_json_value(&value)?;
-                if scrubbed.redacted {
-                    let encoded = serde_json::to_string(&scrubbed.value).map_err(|err| {
-                        CollabError::RedactionFailed(format!(
-                            "failed to encode redacted JSONL record: {err}"
-                        ))
-                    })?;
-                    output.push_str(&encoded);
-                    output.push_str(ending);
-                    any_redacted = true;
-                } else {
-                    output.push_str(raw_record);
+            match serde_json::from_str::<Value>(record) {
+                Ok(value) => {
+                    let scrubbed = self.redact_json_value(&value)?;
+                    if scrubbed.redacted {
+                        let encoded = serde_json::to_string(&scrubbed.value).map_err(|err| {
+                            CollabError::RedactionFailed(format!(
+                                "failed to encode redacted JSONL record: {err}"
+                            ))
+                        })?;
+                        output.push_str(&encoded);
+                        output.push_str(ending);
+                        any_redacted = true;
+                    } else {
+                        output.push_str(raw_record);
+                    }
                 }
-            } else {
-                let scrubbed = self.redact_str(record)?;
-                output.push_str(&scrubbed.value);
-                output.push_str(ending);
-                any_redacted |= scrubbed.redacted;
+                Err(err) if record.as_bytes().contains(&b'\\') => {
+                    return Err(CollabError::RedactionFailed(format!(
+                        "escaped JSONL record failed structural parsing: {err}"
+                    )));
+                }
+                Err(_) => {
+                    let scrubbed = self.redact_str(record)?;
+                    output.push_str(&scrubbed.value);
+                    output.push_str(ending);
+                    any_redacted |= scrubbed.redacted;
+                }
             }
         }
+        let whole_page = self.redact_str(&output)?;
         Ok(RedactionOutput {
-            value: output,
-            redacted: any_redacted,
+            value: whole_page.value,
+            redacted: any_redacted || whole_page.redacted,
         })
     }
 
@@ -293,10 +302,21 @@ impl PayloadRedactor {
             CollabError::RedactionFailed("JSON nesting depth counter overflowed".to_owned())
         })?;
         match value {
-            Value::Null | Value::Bool(_) | Value::Number(_) => Ok(RedactionOutput {
+            Value::Null | Value::Bool(_) => Ok(RedactionOutput {
                 value: value.clone(),
                 redacted: false,
             }),
+            Value::Number(number) => {
+                let out = self.redact_str(&number.to_string())?;
+                Ok(RedactionOutput {
+                    value: if out.redacted {
+                        Value::String(out.value)
+                    } else {
+                        value.clone()
+                    },
+                    redacted: out.redacted,
+                })
+            }
             Value::String(text) => {
                 let out = self.redact_str(text)?;
                 Ok(RedactionOutput {
@@ -577,39 +597,52 @@ fn scan_auth_scheme_tokens(input: &[u8], collector: &mut RuleCollector) {
     }
 }
 
-fn scan_prefixed_tokens(input: &[u8], collector: &mut RuleCollector) {
-    const PREFIXES: &[(&[u8], usize)] = &[
-        (b"sk-proj-", 20),
-        (b"sk-ant-", 20),
-        (b"sk-live-", 16),
-        (b"sk-test-", 16),
-        (b"sk-", 20),
-        (b"github_pat_", 24),
-        (b"ghp_", 16),
-        (b"gho_", 16),
-        (b"ghu_", 16),
-        (b"ghs_", 16),
-        (b"ghr_", 16),
-        (b"glpat-", 16),
-        (b"xoxb-", 16),
-        (b"xoxp-", 16),
-        (b"xoxa-", 16),
-        (b"xoxr-", 16),
-        (b"AIza", 24),
-        (b"AKIA", 20),
-        (b"ASIA", 20),
-        (b"npm_", 16),
-        (b"pypi-", 16),
-    ];
+const PREFIXED_TOKEN_PATTERNS: &[(&[u8], usize)] = &[
+    (b"sk-proj-", 20),
+    (b"sk-ant-", 20),
+    (b"sk-live-", 16),
+    (b"sk-test-", 16),
+    (b"sk-", 20),
+    (b"github_pat_", 24),
+    (b"ghp_", 16),
+    (b"gho_", 16),
+    (b"ghu_", 16),
+    (b"ghs_", 16),
+    (b"ghr_", 16),
+    (b"glpat-", 16),
+    (b"xoxb-", 16),
+    (b"xoxp-", 16),
+    (b"xoxa-", 16),
+    (b"xoxr-", 16),
+    (b"AIza", 24),
+    (b"AKIA", 20),
+    (b"ASIA", 20),
+    (b"npm_", 16),
+    (b"pypi-", 16),
+];
 
+fn scan_prefixed_tokens(input: &[u8], collector: &mut RuleCollector) {
+    scan_prefixed_tokens_inner(input, collector, true);
+}
+
+fn scan_url_component_tokens(input: &[u8], collector: &mut RuleCollector) {
+    scan_prefixed_tokens_inner(input, collector, false);
+}
+
+fn scan_prefixed_tokens_inner(
+    input: &[u8],
+    collector: &mut RuleCollector,
+    require_identifier_boundary: bool,
+) {
     let mut pos: usize = 0;
     while pos < input.len() {
         let rest = input.get(pos..).unwrap_or(&[]);
-        let prev_is_ident =
-            pos > 0 && is_ident_byte(input.get(pos.saturating_sub(1)).copied().unwrap_or(b' '));
+        let prev_is_ident = require_identifier_boundary
+            && pos > 0
+            && is_ident_byte(input.get(pos.saturating_sub(1)).copied().unwrap_or(b' '));
         let mut advanced = false;
         if !prev_is_ident {
-            for (prefix, min_total_len) in PREFIXES {
+            for (prefix, min_total_len) in PREFIXED_TOKEN_PATTERNS {
                 if rest.starts_with(prefix) {
                     let tok_len = rest.iter().take_while(|byte| is_token_byte(**byte)).count();
                     if tok_len >= *min_total_len {
@@ -686,10 +719,10 @@ pub(crate) fn match_jwt_prefix(bytes: &[u8]) -> Option<usize> {
     Some(total)
 }
 
-#[derive(Debug)]
 pub(crate) struct ParsedUrlToken {
     pub(crate) len: usize,
     pub(crate) userinfo: Option<Range<usize>>,
+    path_and_query: Option<Range<usize>>,
     pub(crate) fragment: Option<Range<usize>>,
 }
 
@@ -735,16 +768,17 @@ pub(crate) fn parse_url_token(input: &[u8], start: usize) -> Option<ParsedUrlTok
         .rposition(|byte| *byte == b'@')
         .filter(|at| *at > 0)
         .map(|at| scheme_len..scheme_len.saturating_add(at));
-    let fragment = token
-        .iter()
-        .position(|byte| *byte == b'#')
-        .and_then(|hash| {
-            let start = hash.saturating_add(1);
-            (start < cursor).then_some(start..cursor)
-        });
+    let fragment_start = token.iter().position(|byte| *byte == b'#');
+    let path_and_query = (authority_end < fragment_start.unwrap_or(cursor))
+        .then_some(authority_end..fragment_start.unwrap_or(cursor));
+    let fragment = fragment_start.and_then(|hash| {
+        let start = hash.saturating_add(1);
+        (start < cursor).then_some(start..cursor)
+    });
     Some(ParsedUrlToken {
         len: cursor,
         userinfo,
+        path_and_query,
         fragment,
     })
 }
@@ -762,6 +796,11 @@ fn scan_url_credentials_and_fragments(input: &[u8], collector: &mut RuleCollecto
         if let Some(range) = parsed.userinfo {
             if let Some(userinfo) = token.get(range) {
                 collector.push_span(userinfo);
+            }
+        }
+        if let Some(range) = parsed.path_and_query {
+            if let Some(path_and_query) = token.get(range) {
+                scan_url_component_tokens(path_and_query, collector);
             }
         }
         if let Some(range) = parsed.fragment {

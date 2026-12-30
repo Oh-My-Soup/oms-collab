@@ -1417,3 +1417,67 @@ fn custom_relay_browser_invite_fragment_secrets_are_redacted_as_one_url_boundary
     assert!(!scrubbed.value.contains(key_b64.as_str()));
     assert!(scrubbed.value.contains("#[REDACTED]"));
 }
+
+#[test]
+fn transcript_enforces_each_selected_line_limit_in_forward_and_backward_pages() {
+    let first = "{\"id\":1,\"msg\":\"safe\"}\n";
+    let oversized = format!("{{\"id\":2,\"msg\":\"{}\"}}\n", "X".repeat(100));
+    let last = "{\"id\":3,\"msg\":\"safe\"}\n";
+    let input = format!("{first}{oversized}{last}");
+    let pager = TranscriptPager::with_limits(
+        TranscriptPageLimits::clamped(512, 64, 4_096),
+        PayloadRedactor::new(),
+    );
+
+    for cursor in [
+        TranscriptCursor::After { byte: 0 },
+        TranscriptCursor::Before {
+            byte: input.len() as u64,
+        },
+    ] {
+        let page = pager.read_bytes_page(input.as_bytes(), cursor).unwrap();
+        assert_eq!(page.start_byte, 0);
+        assert_eq!(page.end_byte, input.len() as u64);
+        assert!(page.omitted_oversized_line);
+        assert!(page.text.contains(first.trim_end()));
+        assert!(page.text.contains(last.trim_end()));
+        assert!(page.text.contains(&format!("omitted-{}", first.len())));
+        assert!(!page.text.contains(&"X".repeat(100)));
+    }
+}
+
+#[test]
+fn transcript_structurally_redacts_registered_numeric_scalars() {
+    let pager = TranscriptPager::new(PayloadRedactor::with_secrets(["12345678"]).unwrap());
+    let input = b"{\"id\":1,\"credential\":12345678}\n";
+    let page = pager
+        .read_bytes_page(input, TranscriptCursor::After { byte: 0 })
+        .unwrap();
+    assert!(page.redacted);
+    let decoded: serde_json::Value = serde_json::from_str(page.text.trim()).unwrap();
+    assert_eq!(decoded["credential"], "[REDACTED]");
+    assert!(!page.text.contains("12345678"));
+}
+
+#[test]
+fn transcript_whole_page_pass_redacts_pem_spanning_parser_rejected_lines() {
+    let input = b"-----BEGIN PRIVATE KEY-----\nMIIE-secret-body-0123456789\n-----END PRIVATE KEY-----\n";
+    let page = TranscriptPager::new(PayloadRedactor::new())
+        .read_bytes_page(input, TranscriptCursor::After { byte: 0 })
+        .unwrap();
+    assert!(page.redacted);
+    assert!(!page.text.contains("BEGIN PRIVATE KEY"));
+    assert!(!page.text.contains("MIIE-secret-body"));
+    assert!(!page.text.contains("END PRIVATE KEY"));
+}
+
+#[test]
+fn transcript_fails_closed_when_escaped_json_record_is_structurally_invalid() {
+    let input = br#"{"credential":"ghp_\u0030\u0031\u0032\u0033\u0034\u0035\u0036\u0037\u0038\u0039abcdef"
+"#;
+    assert!(matches!(
+        TranscriptPager::new(PayloadRedactor::new())
+            .read_bytes_page(input, TranscriptCursor::After { byte: 0 }),
+        Err(CollabError::RedactionFailed(_))
+    ));
+}

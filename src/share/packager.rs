@@ -100,14 +100,11 @@ impl SharePackager {
         // compression and encryption (mirroring CollabHost::enqueue_host_frame, CS-55).
         let final_pass = self.redactor.redact_bytes(&json)?;
         redacted |= final_pass.redacted;
-        if final_pass.redacted {
-            let _: serde_json::Value =
-                serde_json::from_slice(&final_pass.value).map_err(|err| {
-                    CollabError::RedactionFailed(format!(
-                        "final JSON redaction pass produced invalid JSON: {err}"
-                    ))
-                })?;
-        }
+        let _: ShareSnapshot = serde_json::from_slice(&final_pass.value).map_err(|err| {
+            CollabError::RedactionFailed(format!(
+                "final share JSON is not a valid ShareSnapshot: {err}"
+            ))
+        })?;
         if final_pass.value.len() > DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES {
             return Err(CollabError::DecompressionLimitExceeded {
                 max_bytes: DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES,

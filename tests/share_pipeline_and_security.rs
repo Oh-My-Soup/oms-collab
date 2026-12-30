@@ -745,3 +745,14 @@ async fn gist_create_accepts_bounded_echoed_content_while_relay_cap_stays_64kib(
     assert_eq!(broker.take_calls().len(), 1);
     assert_eq!(MAX_SHARE_PUBLISH_RESPONSE_BYTES, 64 * 1024);
 }
+
+#[test]
+fn package_rejects_final_json_that_is_valid_value_but_not_a_share_snapshot() {
+    let redactor = PayloadRedactor::with_secrets(["created_at_unix_ms"]).unwrap();
+    let packager = SharePackager::new(redactor);
+    let snapshot = minimal_snapshot(Vec::new());
+    assert!(matches!(
+        packager.package(&snapshot, ShareBudget::Relay1MiB),
+        Err(CollabError::RedactionFailed(_))
+    ));
+}
