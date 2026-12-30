@@ -162,7 +162,7 @@ pub fn normalize_relay_base_url(relay_url: &str) -> Result<Url, CollabError> {
     }
     parsed
         .set_scheme(scheme)
-        .map_err(|_| CollabError::InvalidLink("failed to normalize relay URL".to_owned()))?;
+        .map_err(|()| CollabError::InvalidLink("failed to normalize relay URL".to_owned()))?;
     let normalized_path = parsed.path().trim_end_matches('/').to_owned();
     parsed.set_path(&normalized_path);
     Ok(parsed)

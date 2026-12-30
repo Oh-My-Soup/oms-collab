@@ -46,7 +46,7 @@ pub const MAX_SHARE_PUBLISH_RESPONSE_BYTES: usize = 64 * 1024;
 /// Bounded Gist-create response ceiling. GitHub-compatible servers may echo one base64 file
 /// plus response metadata even when marking that file truncated.
 pub const MAX_GIST_CREATE_RESPONSE_BYTES: usize =
-    ((GIST_MAX_SEALED_BYTES + 2) / 3) * 4 + 512 * 1024;
+    GIST_MAX_SEALED_BYTES.div_ceil(3) * 4 + 512 * 1024;
 
 /// Zero-knowledge encrypted share link (`<viewer_base>/<share_id>#<base64url_key>`).
 ///

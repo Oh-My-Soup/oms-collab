@@ -252,28 +252,25 @@ impl PayloadRedactor {
                 output.push_str(raw_record);
                 continue;
             }
-            match serde_json::from_str::<Value>(record) {
-                Ok(value) => {
-                    let scrubbed = self.redact_json_value(&value)?;
-                    if scrubbed.redacted {
-                        let encoded = serde_json::to_string(&scrubbed.value).map_err(|err| {
-                            CollabError::RedactionFailed(format!(
-                                "failed to encode redacted JSONL record: {err}"
-                            ))
-                        })?;
-                        output.push_str(&encoded);
-                        output.push_str(ending);
-                        any_redacted = true;
-                    } else {
-                        output.push_str(raw_record);
-                    }
-                }
-                Err(_) => {
-                    let scrubbed = self.redact_str(record)?;
-                    output.push_str(&scrubbed.value);
+            if let Ok(value) = serde_json::from_str::<Value>(record) {
+                let scrubbed = self.redact_json_value(&value)?;
+                if scrubbed.redacted {
+                    let encoded = serde_json::to_string(&scrubbed.value).map_err(|err| {
+                        CollabError::RedactionFailed(format!(
+                            "failed to encode redacted JSONL record: {err}"
+                        ))
+                    })?;
+                    output.push_str(&encoded);
                     output.push_str(ending);
-                    any_redacted |= scrubbed.redacted;
+                    any_redacted = true;
+                } else {
+                    output.push_str(raw_record);
                 }
+            } else {
+                let scrubbed = self.redact_str(record)?;
+                output.push_str(&scrubbed.value);
+                output.push_str(ending);
+                any_redacted |= scrubbed.redacted;
             }
         }
         Ok(RedactionOutput {

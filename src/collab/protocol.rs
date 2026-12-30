@@ -314,7 +314,7 @@ const SHRINK_PASSES: &[(usize, usize)] = &[
 ///
 /// Metadata depth is bounded before the first serialization attempt. The public depth ceiling
 /// reserves the full outer `CollabFrame::Host(SnapshotChunk)` container depth, so values near
-/// serde_json's recursion limit cannot bypass shrinking merely because the bare entry is small.
+/// `serde_json`'s recursion limit cannot bypass shrinking merely because the bare entry is small.
 /// Progressive shape-preserving shrinking follows; if the complete wire forms still exceed
 /// 1 MiB (for example, due to massive object keys), a typed placeholder preserves identity.
 pub fn shrink_replicated_entry(entry: &CollabEntry) -> Result<(CollabEntry, bool), CollabError> {
