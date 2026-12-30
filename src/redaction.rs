@@ -696,10 +696,6 @@ fn scan_prefixed_tokens(input: &[u8], collector: &mut RuleCollector) {
     scan_prefixed_tokens_inner(input, collector, true);
 }
 
-fn scan_url_component_tokens(input: &[u8], collector: &mut RuleCollector) {
-    scan_prefixed_tokens_inner(input, collector, false);
-}
-
 fn scan_prefixed_tokens_inner(
     input: &[u8],
     collector: &mut RuleCollector,

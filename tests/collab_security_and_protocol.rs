@@ -1620,10 +1620,10 @@ fn replication_preserves_large_ids_or_errors_and_bounds_final_events() {
 fn browser_fragments_precede_viewer_r_paths_and_insecure_public_links_fail() {
     let room_id = CollabRoomId::generate().unwrap();
     let key = CollabRoomKey::generate().unwrap();
+    let encoded_key = key.to_base64url();
     let browser = format!(
-        "https://app.example.test/r/viewer/#{}.{}",
-        room_id,
-        key.to_base64url()
+        "https://app.example.test/r/viewer/#{}.{encoded_key}",
+        room_id
     );
     assert_eq!(parse_collab_link(&browser).unwrap().room_id, room_id);
     assert!(
