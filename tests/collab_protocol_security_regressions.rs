@@ -1043,7 +1043,7 @@ fn snapshot_sync_rejects_chunk_gaps_and_coalesces_acks_at_capacity_one() {
             next_chunk_index: 0,
         }
     );
-    assert!(gap_guest.entries().is_empty());
+    assert_eq!(gap_guest.entries(), []);
 
     let mut ack_host = new_host(CollabRole::ViewOnly);
     let mut ack_config = CollabGuestConfig::new(3, "ack-coalesce").unwrap();
