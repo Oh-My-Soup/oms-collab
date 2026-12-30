@@ -224,7 +224,7 @@ impl TranscriptPager {
             cursor,
             TranscriptCursor::Tail | TranscriptCursor::Before { .. }
         );
-        let (text, start_byte, end_byte) = fit_page_output(
+        let (text, start_byte, end_byte, omitted_redaction_expansion) = fit_page_output(
             scrubbed.value,
             &original_spans,
             backwards,
@@ -238,7 +238,8 @@ impl TranscriptPager {
             end_byte,
             file_size,
             generation,
-            omitted_oversized_line: bounded_page.omitted_oversized_line,
+            omitted_oversized_line: bounded_page.omitted_oversized_line
+                || omitted_redaction_expansion,
             redacted: scrubbed.redacted,
         })
     }
@@ -303,7 +304,7 @@ impl TranscriptPager {
         }
 
         if end <= page_u64 {
-            let text = String::from_utf8_lossy(&buf).into_owned();
+            let text = decode_transcript_utf8(&buf)?;
             return Ok(RawPage {
                 text,
                 start_byte: 0,
@@ -322,7 +323,7 @@ impl TranscriptPager {
                 })?;
             let slice = buf.get(start_offset..).unwrap_or(&[]);
             return Ok(RawPage {
-                text: String::from_utf8_lossy(slice).into_owned(),
+                text: decode_transcript_utf8(slice)?,
                 start_byte,
                 end_byte: end,
                 omitted_oversized_line: false,
@@ -379,7 +380,7 @@ impl TranscriptPager {
                 })?;
             let slice = body.get(..line_len).unwrap_or(&[]);
             return Ok(RawPage {
-                text: String::from_utf8_lossy(slice).into_owned(),
+                text: decode_transcript_utf8(slice)?,
                 start_byte: byte,
                 end_byte,
                 omitted_oversized_line: false,
@@ -484,7 +485,7 @@ impl TranscriptPager {
         if len_u64 <= max_line_u64 {
             let bytes = read_exact_range(reader, start, end)?;
             return Ok(RawPage {
-                text: String::from_utf8_lossy(&bytes).into_owned(),
+                text: decode_transcript_utf8(&bytes)?,
                 start_byte: start,
                 end_byte: end,
                 omitted_oversized_line: false,
@@ -517,6 +518,17 @@ impl RawPage {
             omitted_oversized_line: false,
         }
     }
+}
+
+fn decode_transcript_utf8(bytes: &[u8]) -> Result<String, CollabError> {
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|err| {
+            CollabError::RedactionFailed(format!(
+                "transcript record is not valid UTF-8 at byte {}",
+                err.valid_up_to()
+            ))
+        })
 }
 
 fn omitted_line_placeholder(start: u64, len: u64, budget: usize) -> String {
@@ -552,14 +564,14 @@ fn fit_page_output(
     budget: usize,
     original_start: u64,
     original_end: u64,
-) -> Result<(String, u64, u64), CollabError> {
+) -> Result<(String, u64, u64, bool), CollabError> {
     if text.len() <= budget {
-        return Ok((text, original_start, original_end));
+        return Ok((text, original_start, original_end, false));
     }
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     if lines.len() != spans.len() {
         return Err(CollabError::RedactionFailed(
-            "redaction changed transcript line count before page-budget continuation".to_owned(),
+            "structural JSONL redaction changed transcript record count".to_owned(),
         ));
     }
     if backwards {
@@ -575,16 +587,22 @@ fn fit_page_output(
             first = index;
         }
         if first == lines.len() {
-            return Err(CollabError::FrameTooLarge {
-                actual_bytes: lines.last().map_or(0, |line| line.len()),
-                limit_bytes: budget,
-            });
+            let span = spans.last().copied().ok_or_else(|| {
+                CollabError::Protocol("missing source span for transcript placeholder".to_owned())
+            })?;
+            let source_len = span.1.saturating_sub(span.0);
+            return Ok((
+                omitted_line_placeholder(span.0, source_len, budget),
+                span.0,
+                span.1,
+                true,
+            ));
         }
         let start = spans.get(first).map_or(original_start, |span| span.0);
         let selected = lines.get(first..).ok_or_else(|| {
             CollabError::Protocol("invalid backward transcript page boundary".to_owned())
         })?;
-        Ok((selected.concat(), start, original_end))
+        Ok((selected.concat(), start, original_end, false))
     } else {
         let mut used = 0_usize;
         let mut count = 0_usize;
@@ -597,10 +615,16 @@ fn fit_page_output(
             count = count.saturating_add(1);
         }
         if count == 0 {
-            return Err(CollabError::FrameTooLarge {
-                actual_bytes: lines.first().map_or(0, |line| line.len()),
-                limit_bytes: budget,
-            });
+            let span = spans.first().copied().ok_or_else(|| {
+                CollabError::Protocol("missing source span for transcript placeholder".to_owned())
+            })?;
+            let source_len = span.1.saturating_sub(span.0);
+            return Ok((
+                omitted_line_placeholder(span.0, source_len, budget),
+                span.0,
+                span.1,
+                true,
+            ));
         }
         let end = spans
             .get(count.saturating_sub(1))
@@ -608,7 +632,7 @@ fn fit_page_output(
         let selected = lines.get(..count).ok_or_else(|| {
             CollabError::Protocol("invalid forward transcript page boundary".to_owned())
         })?;
-        Ok((selected.concat(), original_start, end))
+        Ok((selected.concat(), original_start, end, false))
     }
 }
 

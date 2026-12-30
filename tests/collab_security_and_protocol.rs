@@ -24,9 +24,9 @@ use oms_collab::{
     GuestSyncPhase, HOST_PEER_ID, HostCollabFrame, HostGuestAction, MAX_SEALED_ENVELOPE_BYTES,
     PayloadRedactor, QrInk, QrLevel, RelayEnvelopeDelivery, SealedCollabEnvelope,
     SessionKeyContext, SsrfGuard, SsrfPolicy, SsrfViolationKind, StaticDnsResolver,
-    TranscriptCursor, TranscriptPageLimits, TranscriptPager, derive_session_keys, encode_qr,
-    format_collab_link, format_collab_web_link, parse_collab_link, render_qr_unicode,
-    render_qr_unicode_with_options, shrink_replicated_entry,
+    TranscriptCursor, TranscriptPageLimits, TranscriptPager, collab::MAX_REPLICATED_PAYLOAD_BYTES,
+    derive_session_keys, encode_qr, format_collab_link, format_collab_web_link, parse_collab_link,
+    render_qr_unicode, render_qr_unicode_with_options, shrink_replicated_entry,
 };
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
@@ -1461,16 +1461,26 @@ fn transcript_structurally_redacts_registered_numeric_scalars() {
 }
 
 #[test]
-fn transcript_whole_page_pass_redacts_pem_spanning_parser_rejected_lines() {
-    let input =
-        b"-----BEGIN PRIVATE KEY-----\nMIIE-secret-body-0123456789\n-----END PRIVATE KEY-----\n";
-    let page = TranscriptPager::new(PayloadRedactor::new())
-        .read_bytes_page(input, TranscriptCursor::After { byte: 0 })
-        .unwrap();
-    assert!(page.redacted);
-    assert!(!page.text.contains("BEGIN PRIVATE KEY"));
-    assert!(!page.text.contains("MIIE-secret-body"));
-    assert!(!page.text.contains("END PRIVATE KEY"));
+fn transcript_rejects_non_json_pem_records_even_when_a_page_starts_inside_the_block() {
+    let header = "-----BEGIN PRIVATE KEY-----\n";
+    let preceding_body = format!("{}\n", "A".repeat(80));
+    let selected_body = "12345678\n";
+    let input = format!("{header}{preceding_body}{selected_body}-----END PRIVATE KEY-----\n");
+    let selected_end = (header.len() + preceding_body.len() + selected_body.len()) as u64;
+    let pager = TranscriptPager::with_limits(
+        TranscriptPageLimits::clamped(64, 64, 4_096),
+        PayloadRedactor::new(),
+    );
+    for cursor in [
+        TranscriptCursor::After { byte: 0 },
+        TranscriptCursor::Before { byte: selected_end },
+        TranscriptCursor::Tail,
+    ] {
+        assert!(matches!(
+            pager.read_bytes_page(input.as_bytes(), cursor),
+            Err(CollabError::RedactionFailed(_))
+        ));
+    }
 }
 
 #[test]
@@ -1500,15 +1510,17 @@ fn transcript_inspects_omitted_source_and_enforces_output_budget_with_continuati
         Err(CollabError::RedactionFailed(_))
     ));
 
-    let line = "12345678 12345678 abcdefgh\n";
+    let line = format!("{{\"v\":\"{}\"}}\n", ["12345678"; 6].join(" "));
+    assert!(line.len() <= 64);
     let input = format!("{line}{line}");
     let pager = TranscriptPager::with_limits(
         TranscriptPageLimits::clamped(64, 64, 4_096),
-        PayloadRedactor::with_secrets(["12345678", "abcdefgh"]).unwrap(),
+        PayloadRedactor::with_secrets(["12345678"]).unwrap(),
     );
     let first = pager
         .read_bytes_page(input.as_bytes(), TranscriptCursor::After { byte: 0 })
         .unwrap();
+    assert!(first.omitted_oversized_line);
     assert!(first.text.len() <= 64);
     assert_eq!(first.end_byte, line.len() as u64);
     let second = pager
@@ -1519,8 +1531,24 @@ fn transcript_inspects_omitted_source_and_enforces_output_budget_with_continuati
             },
         )
         .unwrap();
+    assert!(second.omitted_oversized_line);
     assert!(second.text.len() <= 64);
     assert_eq!(second.end_byte, input.len() as u64);
+}
+
+#[test]
+fn transcript_rejects_invalid_utf8_before_calculating_continuation_offsets() {
+    let mut input = b"{\"v\":\"".to_vec();
+    input.extend_from_slice(&[0xff; 8]);
+    input.extend_from_slice(b"\"}\n");
+    assert!(matches!(
+        TranscriptPager::with_limits(
+            TranscriptPageLimits::clamped(64, 64, 1_024),
+            PayloadRedactor::new(),
+        )
+        .read_bytes_page(&input, TranscriptCursor::After { byte: 0 }),
+        Err(CollabError::RedactionFailed(_))
+    ));
 }
 
 #[test]
@@ -1614,6 +1642,50 @@ fn replication_preserves_large_ids_or_errors_and_bounds_final_events() {
         }),
         Err(CollabError::FrameTooLarge { .. })
     ));
+
+    let escaped_newlines = br"\n\n\n\n";
+    let expansion_redactor = PayloadRedactor::with_secrets([escaped_newlines]).unwrap();
+    let base_event = EngineEvent::Warning {
+        code: "expanded".to_owned(),
+        message: "\n\n\n\n".to_owned(),
+    };
+    let base_frame = CollabFrame::Host(HostCollabFrame::Event {
+        event: base_event.clone(),
+    });
+    let base_len = serde_json::to_vec(&base_frame).unwrap().len();
+    let padding = MAX_REPLICATED_PAYLOAD_BYTES.checked_sub(base_len).unwrap();
+    let expanded_event = EngineEvent::Warning {
+        code: "expanded".to_owned(),
+        message: format!("{}{}", "\n\n\n\n", "P".repeat(padding)),
+    };
+    assert_eq!(
+        serde_json::to_vec(&CollabFrame::Host(HostCollabFrame::Event {
+            event: expanded_event.clone(),
+        }))
+        .unwrap()
+        .len(),
+        MAX_REPLICATED_PAYLOAD_BYTES
+    );
+    let mut expansion_host = CollabHost::start(
+        CollabHostConfig::new(
+            SessionId::new(502),
+            BranchId::new(1),
+            "host",
+            "wss://relay.example.test",
+            CollabRole::Control,
+        ),
+        expansion_redactor,
+        Arc::new(RecordingApprovalChannel::approving()),
+    )
+    .unwrap();
+    assert!(matches!(
+        expansion_host.broadcast_event(&expanded_event),
+        Err(CollabError::FrameTooLarge {
+            actual_bytes,
+            limit_bytes: MAX_REPLICATED_PAYLOAD_BYTES,
+        }) if actual_bytes > MAX_REPLICATED_PAYLOAD_BYTES
+    ));
+    assert_eq!(expansion_host.queued_broadcast_len(), 0);
 }
 
 #[test]
@@ -1646,6 +1718,10 @@ fn browser_fragments_precede_viewer_r_paths_and_insecure_public_links_fail() {
             None,
         )
         .is_ok()
+    );
+    assert!(
+        format_collab_web_link("ws://[::1]:9000", "http://[::1]:3000", &room_id, &key, None,)
+            .is_ok()
     );
 }
 

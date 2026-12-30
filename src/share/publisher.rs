@@ -9,7 +9,7 @@
 //!   supporting both the 1 MiB share relay and 5 MiB secret GitHub Gists (authenticated via opaque
 //!   [`SecretHandleId`]).
 
-use std::{collections::BTreeMap, fmt, net::IpAddr, sync::Arc};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use oms_contracts::{CredentialScope, SecretHandleId};
@@ -169,13 +169,12 @@ impl ShareLink {
 }
 
 fn is_explicit_loopback_url(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
+    match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    }
 }
 
 /// Destination backend selected for [`SharePublisher::publish`].

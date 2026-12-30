@@ -1010,6 +1010,75 @@ fn large_snapshot_over_255_chunks_streams_via_ack_pacing_without_starving_active
 }
 
 #[test]
+fn snapshot_sync_rejects_chunk_gaps_and_coalesces_acks_at_capacity_one() {
+    let snapshot: Vec<CollabEntry> = (0..129)
+        .map(|index| sample_entry(&format!("snapshot-{index}"), "value"))
+        .collect();
+
+    let mut gap_host = new_host(CollabRole::ViewOnly);
+    let mut gap_config = CollabGuestConfig::new(2, "gap-check").unwrap();
+    gap_config.max_outbound_queue = 1;
+    let mut gap_guest = CollabGuest::connect(
+        gap_host.invite_link(CollabRole::ViewOnly).unwrap(),
+        gap_config,
+    )
+    .unwrap();
+    let hello = gap_guest.drain_outbound();
+    gap_host
+        .handle_sealed_guest_envelope(&hello[0].envelope, &snapshot)
+        .unwrap();
+    let deliveries = gap_host.drain_peer_outbound(2);
+    assert_eq!(deliveries.len(), 3);
+    gap_guest
+        .handle_sealed_host_envelope(&deliveries[0].envelope)
+        .unwrap();
+    assert!(matches!(
+        gap_guest.handle_sealed_host_envelope(&deliveries[2].envelope),
+        Err(CollabError::Protocol(_))
+    ));
+    assert_eq!(
+        gap_guest.phase(),
+        GuestSyncPhase::SyncingSnapshot {
+            expected_entries: 129,
+            next_chunk_index: 0,
+        }
+    );
+    assert!(gap_guest.entries().is_empty());
+
+    let mut ack_host = new_host(CollabRole::ViewOnly);
+    let mut ack_config = CollabGuestConfig::new(3, "ack-coalesce").unwrap();
+    ack_config.max_outbound_queue = 1;
+    let mut ack_guest = CollabGuest::connect(
+        ack_host.invite_link(CollabRole::ViewOnly).unwrap(),
+        ack_config,
+    )
+    .unwrap();
+    let hello = ack_guest.drain_outbound();
+    ack_host
+        .handle_sealed_guest_envelope(&hello[0].envelope, &snapshot)
+        .unwrap();
+    for delivery in ack_host.drain_peer_outbound(3) {
+        ack_guest
+            .handle_sealed_host_envelope(&delivery.envelope)
+            .unwrap();
+    }
+    assert_eq!(ack_guest.phase(), GuestSyncPhase::Live);
+    assert_eq!(ack_guest.entries().len(), snapshot.len());
+
+    let cumulative_ack = ack_guest.drain_outbound();
+    assert_eq!(cumulative_ack.len(), 1);
+    assert!(matches!(
+        ack_host
+            .handle_sealed_guest_envelope(&cumulative_ack[0].envelope, &[])
+            .unwrap(),
+        HostGuestAction::SnapshotAck {
+            from_peer_id: 3,
+            chunks_received: 2,
+        }
+    ));
+}
+
+#[test]
 fn failed_join_admission_is_atomic_and_repeated_hello_cannot_starve_peers() {
     // 1. Atomic failure when per-peer queue cap (< 2) cannot fit Welcome + initial SnapshotChunk.
     let mut tiny_cfg = CollabHostConfig::new(

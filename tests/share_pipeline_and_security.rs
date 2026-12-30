@@ -404,6 +404,19 @@ fn share_link_keeps_decryption_key_strictly_in_fragment_and_redacts_debug() {
         )),
         Err(CollabError::InvalidLink(_))
     ));
+
+    for base in ["http://127.0.0.1:8080/s", "http://[::1]:8080/s"] {
+        let loopback = ShareLink::new(
+            url::Url::parse(base).unwrap(),
+            "shareId_0123456789".to_owned(),
+            key.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            ShareLink::parse(loopback.url_with_fragment().as_str()).unwrap(),
+            loopback
+        );
+    }
 }
 
 #[tokio::test]

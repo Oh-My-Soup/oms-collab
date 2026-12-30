@@ -421,6 +421,29 @@ fn url_userinfo_and_fragments_redact_without_losing_safe_ipv6_url_components() {
     assert!(
         diagnostic.contains("https://[REDACTED]@[2606:2800:220:1::1]:8443/path?q=safe#[REDACTED]")
     );
+    let displayed = CollabError::transport_denied(raw).to_string();
+    assert!(!displayed.contains("alice:password123"));
+    assert!(!displayed.contains("FragmentSecret0123456789"));
+}
+
+#[test]
+fn serialized_json_url_fragment_redaction_preserves_quote_and_backslash_escapes() {
+    let value = serde_json::json!({
+        "quoted": "see \"https://docs.example/#install-guide\" now",
+        "backslashes": "see \"https://docs.example/#secret\\\\tail\" now",
+    });
+    let encoded = serde_json::to_vec(&value).unwrap();
+    let output = PayloadRedactor::new().redact_bytes(&encoded).unwrap();
+    assert!(output.redacted);
+    let decoded: serde_json::Value = serde_json::from_slice(&output.value).unwrap();
+    assert_eq!(
+        decoded["quoted"],
+        "see \"https://docs.example/#[REDACTED]\" now"
+    );
+    assert_eq!(
+        decoded["backslashes"],
+        "see \"https://docs.example/#[REDACTED]\" now"
+    );
 }
 
 #[test]
@@ -467,6 +490,9 @@ fn url_path_and_query_scan_known_tokens_without_weakening_structural_redaction()
             .starts_with("https://[REDACTED]@example.test/prefix")
     );
     assert!(output.value.ends_with("#[REDACTED]"));
+    let diagnostic = scrub_diagnostic_text(&raw);
+    assert!(!diagnostic.contains(path_token));
+    assert!(!diagnostic.contains(query_token));
 }
 
 #[test]
@@ -488,6 +514,14 @@ fn overlapping_explicit_secrets_are_replaced_as_one_merged_interval() {
     let redactor = PayloadRedactor::with_secrets(["abcdefgh", "cdefghij"]).unwrap();
     let output = redactor.redact_str("xxabcdefghijyy").unwrap();
     assert_eq!(output.value, "xx[REDACTED]yy");
+}
+
+#[test]
+fn dense_overlapping_explicit_matches_use_bounded_linear_storage() {
+    let secrets: Vec<String> = (8..=64).map(|len| "A".repeat(len)).collect();
+    let redactor = PayloadRedactor::with_secrets(secrets.iter().map(String::as_bytes)).unwrap();
+    let output = redactor.redact_str(&"A".repeat(64 * 1024)).unwrap();
+    assert_eq!(output.value, "[REDACTED]");
 }
 
 #[test]

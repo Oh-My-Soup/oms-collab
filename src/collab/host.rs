@@ -23,6 +23,7 @@ use oms_contracts::{
     SessionId,
 };
 use oms_sdk::{Clock, SystemClock, TrustedApprovalChannel, sanitize_terminal_text};
+use serde::Serialize;
 
 use self::peer_state::{IssuedInvite, PeerSession, QueuedBroadcast, QueuedDelivery};
 use crate::{
@@ -51,6 +52,12 @@ use crate::{
     error::{CollabError, truncate_utf8_bytes},
     redaction::PayloadRedactor,
 };
+
+#[derive(Serialize)]
+#[serde(tag = "dir", content = "frame", rename_all = "snake_case")]
+enum HostWireFrameRef<'a> {
+    Host(&'a HostCollabFrame),
+}
 
 /// Configuration for hosting a collaborative session room.
 #[derive(Debug, Clone)]
@@ -429,17 +436,17 @@ impl CollabHost {
     /// Redact, enforce the final serialized 1 MiB frame ceiling, encrypt, and enqueue an event.
     pub fn broadcast_event(&mut self, event: &EngineEvent) -> Result<(), CollabError> {
         self.ensure_open()?;
+        self.ensure_broadcast_queue_capacity()?;
         let scrubbed = self.redact_engine_event(event)?;
         let frame = HostCollabFrame::Event { event: scrubbed };
-        let encoded = serde_json::to_vec(&CollabFrame::Host(frame.clone()))
-            .map_err(|err| CollabError::Protocol(format!("serialize host event failed: {err}")))?;
-        if encoded.len() > MAX_REPLICATED_PAYLOAD_BYTES {
+        let (frame, final_bytes) = self.serialize_and_redact_broadcast(frame)?;
+        if final_bytes.len() > MAX_REPLICATED_PAYLOAD_BYTES {
             return Err(CollabError::FrameTooLarge {
-                actual_bytes: encoded.len(),
+                actual_bytes: final_bytes.len(),
                 limit_bytes: MAX_REPLICATED_PAYLOAD_BYTES,
             });
         }
-        self.enqueue_broadcast_frame(frame)
+        self.enqueue_prepared_broadcast_frame(&frame, final_bytes)
     }
 
     /// Verify Ed25519 signature, decrypt with the peer's unique X25519+HKDF `g2h` subkey,
@@ -760,7 +767,7 @@ impl CollabHost {
                 .map(|(_, participant)| participant.clone())
                 .collect(),
         };
-        let redacted_plaintext =
+        let (_redacted_state, redacted_plaintext) =
             self.serialize_and_redact_broadcast(HostCollabFrame::State { state })?;
         let order = allocate_staged_order(&mut next_order)?;
         let envelope = seal_broadcast_plaintext(
@@ -820,15 +827,28 @@ impl CollabHost {
             .min()
     }
 
-    fn enqueue_broadcast_frame(&mut self, host_frame: HostCollabFrame) -> Result<(), CollabError> {
+    fn ensure_broadcast_queue_capacity(&self) -> Result<(), CollabError> {
         if self.broadcast_queue.len() >= self.config.max_outbound_queue {
             return Err(CollabError::CapacityExceeded(format!(
                 "outbound collab broadcast queue reached cap of {}",
                 self.config.max_outbound_queue
             )));
         }
+        Ok(())
+    }
+
+    fn enqueue_broadcast_frame(&mut self, host_frame: HostCollabFrame) -> Result<(), CollabError> {
+        self.ensure_broadcast_queue_capacity()?;
+        let (host_frame, redacted_plaintext) = self.serialize_and_redact_broadcast(host_frame)?;
+        self.enqueue_prepared_broadcast_frame(&host_frame, redacted_plaintext)
+    }
+
+    fn enqueue_prepared_broadcast_frame(
+        &mut self,
+        host_frame: &HostCollabFrame,
+        redacted_plaintext: Vec<u8>,
+    ) -> Result<(), CollabError> {
         let is_state_frame = matches!(host_frame, HostCollabFrame::State { .. });
-        let redacted_plaintext = self.serialize_and_redact_broadcast(host_frame)?;
         let mut next_order = self.next_enqueue_order;
         let order = allocate_staged_order(&mut next_order)?;
         let envelope = seal_broadcast_plaintext(
@@ -853,12 +873,13 @@ impl CollabHost {
     fn serialize_and_redact_broadcast(
         &self,
         host_frame: HostCollabFrame,
-    ) -> Result<Vec<u8>, CollabError> {
-        let wire_frame = CollabFrame::Host(host_frame);
+    ) -> Result<(HostCollabFrame, Vec<u8>), CollabError> {
+        let wire_frame = HostWireFrameRef::Host(&host_frame);
         let plaintext = serde_json::to_vec(&wire_frame)
             .map_err(|err| CollabError::Protocol(format!("serialize host frame failed: {err}")))?;
         // Final mandatory redaction guard on the serialized payload bytes before encryption (CS-55).
-        Ok(self.redactor.redact_bytes(&plaintext)?.value)
+        let final_bytes = self.redactor.redact_bytes(&plaintext)?.value;
+        Ok((host_frame, final_bytes))
     }
 
     pub(super) fn seal_peer_unicast_envelope(

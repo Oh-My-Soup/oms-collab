@@ -4,7 +4,7 @@
 //! keys, invite identifiers, and optional write tokens reside exclusively in the client-side
 //! `#fragment` so HTTP servers and proxy access logs never observe key material (`CS-54`, `R19`).
 
-use std::{fmt, net::IpAddr};
+use std::fmt;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use url::Url;
@@ -417,13 +417,12 @@ fn parse_collab_link_inner(raw: &str, depth: u8) -> Result<CollabLink, CollabErr
 }
 
 fn is_explicit_loopback_url(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
+    match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    }
 }
 
 fn split_room_and_secret(compact: &str) -> Option<(&str, &str)> {

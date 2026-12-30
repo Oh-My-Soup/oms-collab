@@ -229,6 +229,9 @@ impl PayloadRedactor {
     /// Scrub complete JSONL records structurally so escaped credentials in decoded object keys
     /// and string values cannot evade detection. Records with no replacements retain their exact
     /// original bytes; changed records are re-encoded while caller-owned file offsets stay intact.
+    ///
+    /// Non-JSON records are rejected. Besides enforcing the JSONL contract, this prevents a page
+    /// boundary from hiding the opening marker of a multiline secret such as a PEM private key.
     pub(crate) fn redact_jsonl_records(
         &self,
         input: &str,
@@ -247,39 +250,31 @@ impl PayloadRedactor {
                 output.push_str(raw_record);
                 continue;
             }
-            match serde_json::from_str::<Value>(record) {
-                Ok(value) => {
-                    let scrubbed = self.redact_json_value(&value)?;
-                    if scrubbed.redacted {
-                        let encoded = serde_json::to_string(&scrubbed.value).map_err(|err| {
-                            CollabError::RedactionFailed(format!(
-                                "failed to encode redacted JSONL record: {err}"
-                            ))
-                        })?;
-                        output.push_str(&encoded);
-                        output.push_str(ending);
-                        any_redacted = true;
-                    } else {
-                        output.push_str(raw_record);
-                    }
-                }
-                Err(err) if record.as_bytes().contains(&b'\\') => {
-                    return Err(CollabError::RedactionFailed(format!(
-                        "escaped JSONL record failed structural parsing: {err}"
-                    )));
-                }
-                Err(_) => {
-                    let scrubbed = self.redact_str(record)?;
-                    output.push_str(&scrubbed.value);
-                    output.push_str(ending);
-                    any_redacted |= scrubbed.redacted;
-                }
+            let value = serde_json::from_str::<Value>(record).map_err(|err| {
+                CollabError::RedactionFailed(format!("transcript record is not valid JSON: {err}"))
+            })?;
+            if !value.is_object() {
+                return Err(CollabError::RedactionFailed(
+                    "transcript JSONL record must be an object".to_owned(),
+                ));
+            }
+            let scrubbed = self.redact_json_value(&value)?;
+            if scrubbed.redacted {
+                let encoded = serde_json::to_string(&scrubbed.value).map_err(|err| {
+                    CollabError::RedactionFailed(format!(
+                        "failed to encode redacted JSONL record: {err}"
+                    ))
+                })?;
+                output.push_str(&encoded);
+                output.push_str(ending);
+                any_redacted = true;
+            } else {
+                output.push_str(raw_record);
             }
         }
-        let whole_page = self.redact_str(&output)?;
         Ok(RedactionOutput {
-            value: whole_page.value,
-            redacted: any_redacted || whole_page.redacted,
+            value: output,
+            redacted: any_redacted,
         })
     }
 
@@ -365,44 +360,81 @@ impl PayloadRedactor {
     }
 
     fn redact_explicit_merged(&self, input: &[u8]) -> Vec<u8> {
-        let mut intervals: Vec<Range<usize>> = Vec::new();
-        for rule in &self.explicit_rules {
-            let pattern = rule.pattern.as_slice();
-            let mut offset: usize = 0;
-            while offset.saturating_add(pattern.len()) <= input.len() {
-                let Some(found) = find_subslice(input.get(offset..).unwrap_or(&[]), pattern) else {
-                    break;
-                };
-                let start = offset.saturating_add(found);
-                let end = start.saturating_add(pattern.len());
-                intervals.push(start..end);
-                offset = start.saturating_add(1);
-            }
-        }
-        if intervals.is_empty() {
+        if self.explicit_rules.is_empty() {
             return input.to_vec();
         }
-        intervals.sort_by_key(|interval| interval.start);
-        let mut merged: Vec<Range<usize>> = Vec::with_capacity(intervals.len());
-        for interval in intervals {
-            if let Some(last) = merged.last_mut() {
-                if interval.start <= last.end {
-                    last.end = last.end.max(interval.end);
-                    continue;
+
+        // A difference map keeps storage linear in the payload size even when many rules have
+        // millions of overlapping matches. KMP makes each per-rule scan linear as well.
+        let mut coverage_delta = vec![0_i32; input.len().saturating_add(1)];
+        let mut any_match = false;
+        for rule in &self.explicit_rules {
+            let pattern = rule.pattern.as_slice();
+            let failure = kmp_failure_table(pattern);
+            let mut matched = 0_usize;
+            for (index, &byte) in input.iter().enumerate() {
+                while matched > 0 && pattern.get(matched).copied() != Some(byte) {
+                    matched = failure.get(matched.saturating_sub(1)).copied().unwrap_or(0);
+                }
+                if pattern.get(matched).copied() == Some(byte) {
+                    matched = matched.saturating_add(1);
+                }
+                if matched == pattern.len() {
+                    let end = index.saturating_add(1);
+                    let start = end.saturating_sub(pattern.len());
+                    if let Some(delta) = coverage_delta.get_mut(start) {
+                        *delta = delta.saturating_add(1);
+                    }
+                    if let Some(delta) = coverage_delta.get_mut(end) {
+                        *delta = delta.saturating_sub(1);
+                    }
+                    any_match = true;
+                    matched = failure.get(matched.saturating_sub(1)).copied().unwrap_or(0);
                 }
             }
-            merged.push(interval);
         }
+        if !any_match {
+            return input.to_vec();
+        }
+
         let mut output = Vec::with_capacity(input.len());
-        let mut cursor = 0;
-        for interval in merged {
-            output.extend_from_slice(input.get(cursor..interval.start).unwrap_or(&[]));
-            output.extend_from_slice(REDACTED_MARKER.as_bytes());
-            cursor = interval.end;
+        let mut active = 0_i32;
+        let mut in_match = false;
+        let mut cursor = 0_usize;
+        for position in 0..input.len() {
+            active = active.saturating_add(coverage_delta.get(position).copied().unwrap_or(0));
+            if active > 0 && !in_match {
+                output.extend_from_slice(input.get(cursor..position).unwrap_or(&[]));
+                output.extend_from_slice(REDACTED_MARKER.as_bytes());
+                in_match = true;
+            } else if active == 0 && in_match {
+                cursor = position;
+                in_match = false;
+            }
+        }
+        if in_match {
+            cursor = input.len();
         }
         output.extend_from_slice(input.get(cursor..).unwrap_or(&[]));
         output
     }
+}
+
+fn kmp_failure_table(pattern: &[u8]) -> Vec<usize> {
+    let mut failure = vec![0_usize; pattern.len()];
+    let mut prefix = 0_usize;
+    for index in 1..pattern.len() {
+        while prefix > 0 && pattern.get(prefix) != pattern.get(index) {
+            prefix = failure.get(prefix.saturating_sub(1)).copied().unwrap_or(0);
+        }
+        if pattern.get(prefix) == pattern.get(index) {
+            prefix = prefix.saturating_add(1);
+        }
+        if let Some(slot) = failure.get_mut(index) {
+            *slot = prefix;
+        }
+    }
+    failure
 }
 
 fn map_kernel_error(err: RedactionKernelError) -> CollabError {
@@ -808,6 +840,25 @@ pub(crate) fn parse_url_token(input: &[u8], start: usize) -> Option<ParsedUrlTok
     while let Some(&byte) = rest.get(cursor) {
         if byte.is_ascii_whitespace() || matches!(byte, b'"' | b'\'' | b'<' | b'>' | b')') {
             break;
+        }
+        if byte == b'\\' {
+            let run_start = cursor;
+            while rest.get(cursor) == Some(&b'\\') {
+                cursor = cursor.saturating_add(1);
+            }
+            if rest.get(cursor) == Some(&b'"') {
+                // Retain complete escaped backslashes belonging to the URL, but exclude the
+                // final escape that introduces a quoted prose delimiter. This keeps serialized
+                // JSON valid when the URL fragment is replaced.
+                let run_len = cursor.saturating_sub(run_start);
+                cursor = if run_len % 2 == 0 {
+                    cursor
+                } else {
+                    cursor.saturating_sub(1)
+                };
+                break;
+            }
+            continue;
         }
         if byte == b'[' {
             inside_ipv6_brackets = true;
