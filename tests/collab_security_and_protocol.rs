@@ -1622,8 +1622,9 @@ fn browser_fragments_precede_viewer_r_paths_and_insecure_public_links_fail() {
     let key = CollabRoomKey::generate().unwrap();
     let encoded_key = key.to_base64url();
     let browser = format!(
-        "https://app.example.test/r/viewer/#{}.{encoded_key}",
-        room_id
+        "https://app.example.test/r/viewer/#{}.{}",
+        room_id,
+        encoded_key.as_str()
     );
     assert_eq!(parse_collab_link(&browser).unwrap().room_id, room_id);
     assert!(
