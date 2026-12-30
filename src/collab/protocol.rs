@@ -25,8 +25,9 @@ pub const HOST_PEER_ID: u32 = 0;
 /// Hard per-payload ceiling for host->guest replicated entries and events (`1 MiB`, `CS-37`).
 pub const MAX_REPLICATED_PAYLOAD_BYTES: usize = 1024 * 1024;
 
-/// Maximum JSON nesting depth permitted during replication shrinking (`CS-37`).
-pub const MAX_REPLICATED_JSON_DEPTH: usize = 128;
+/// Maximum metadata nesting depth after reserving six levels for the deepest
+/// `CollabFrame::Host(SnapshotChunk)` wire containers (`CS-37`).
+pub const MAX_REPLICATED_JSON_DEPTH: usize = 128 - 6;
 
 /// Maximum participant display name length in UTF-8 bytes (`CS-37`).
 pub const MAX_PARTICIPANT_NAME_BYTES: usize = 64;
@@ -308,24 +309,33 @@ const SHRINK_PASSES: &[(usize, usize)] = &[
     (64, 4),
 ];
 
-/// Ensure a [`CollabEntry`] serializes strictly within [`MAX_REPLICATED_PAYLOAD_BYTES`].
+/// Ensure a [`CollabEntry`] fits inside both live-entry and snapshot-chunk wire frames under
+/// [`MAX_REPLICATED_PAYLOAD_BYTES`].
 ///
-/// Applies progressive shape-preserving shrinking (string truncation, array clipping, JSON
-/// depth bounding) first; if the serialized entry still exceeds 1 MiB (e.g. massive object
-/// keys), substitutes a typed `collab-entry-too-large` placeholder preserving `id`,
-/// `parent_id`, and `timestamp_unix_ms`.
+/// Metadata depth is bounded before the first serialization attempt. The public depth ceiling
+/// reserves the full outer `CollabFrame::Host(SnapshotChunk)` container depth, so values near
+/// serde_json's recursion limit cannot bypass shrinking merely because the bare entry is small.
+/// Progressive shape-preserving shrinking follows; if the complete wire forms still exceed
+/// 1 MiB (for example, due to massive object keys), a typed placeholder preserves identity.
 pub fn shrink_replicated_entry(entry: &CollabEntry) -> Result<(CollabEntry, bool), CollabError> {
-    if serialized_fits(entry, MAX_REPLICATED_PAYLOAD_BYTES)? {
-        return Ok((entry.clone(), false));
+    let mut depth_bounded = entry.clone();
+    let mut changed = false;
+    if let Some(metadata) = &entry.metadata {
+        let bounded = shrink_json_value(metadata, usize::MAX, usize::MAX, 0);
+        changed = bounded != *metadata;
+        depth_bounded.metadata = Some(bounded);
+    }
+    if serialized_wire_forms_fit(&depth_bounded, MAX_REPLICATED_PAYLOAD_BYTES)? {
+        return Ok((depth_bounded, changed));
     }
 
     for &(string_cap, array_limit) in SHRINK_PASSES {
-        let mut candidate = entry.clone();
+        let mut candidate = depth_bounded.clone();
         candidate.content = clip_collab_string(&candidate.content, string_cap);
-        if let Some(meta) = &candidate.metadata {
+        if let Some(meta) = &depth_bounded.metadata {
             candidate.metadata = Some(shrink_json_value(meta, string_cap, array_limit, 0));
         }
-        if serialized_fits(&candidate, MAX_REPLICATED_PAYLOAD_BYTES)? {
+        if serialized_wire_forms_fit(&candidate, MAX_REPLICATED_PAYLOAD_BYTES)? {
             return Ok((candidate, true));
         }
     }
@@ -345,6 +355,24 @@ pub fn shrink_replicated_entry(entry: &CollabEntry) -> Result<(CollabEntry, bool
         metadata: None,
     };
     Ok((placeholder, true))
+}
+
+fn serialized_wire_forms_fit(
+    entry: &CollabEntry,
+    limit: usize,
+) -> Result<bool, CollabError> {
+    let live = CollabFrame::Host(HostCollabFrame::Entry {
+        entry: entry.clone(),
+    });
+    if !serialized_fits(&live, limit)? {
+        return Ok(false);
+    }
+    let snapshot = CollabFrame::Host(HostCollabFrame::SnapshotChunk {
+        chunk_index: u32::MAX,
+        entries: vec![entry.clone()],
+        is_final: true,
+    });
+    serialized_fits(&snapshot, limit)
 }
 
 fn serialized_fits<T: Serialize>(value: &T, limit: usize) -> Result<bool, CollabError> {

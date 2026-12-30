@@ -1334,3 +1334,90 @@ fn host_remove_guest_and_graceful_stop_close_room_and_notify_peers() {
         Err(CollabError::Protocol(_))
     ));
 }
+
+#[test]
+fn replicated_metadata_depth_is_bounded_before_full_live_and_snapshot_wire_serialization() {
+    let mut metadata = serde_json::Value::String("leaf".to_owned());
+    for _ in 0..140 {
+        metadata = serde_json::json!({ "next": metadata });
+    }
+    let entry = CollabEntry {
+        metadata: Some(metadata),
+        ..sample_entry("deep-metadata", "small")
+    };
+    let (bounded, changed) = shrink_replicated_entry(&entry).unwrap();
+    assert!(changed);
+    serde_json::to_vec(&CollabFrame::Host(HostCollabFrame::Entry {
+        entry: bounded.clone(),
+    }))
+    .unwrap();
+    serde_json::to_vec(&CollabFrame::Host(HostCollabFrame::SnapshotChunk {
+        chunk_index: 0,
+        entries: vec![bounded],
+        is_final: true,
+    }))
+    .unwrap();
+}
+
+#[test]
+fn transcript_jsonl_redacts_decoded_escaped_keys_and_values_without_changing_raw_offsets() {
+    let unchanged = "{ \"id\": 1, \"message\": \"safe\" }\n";
+    let escaped =
+        r#"{"ghp_\u0030\u0031\u0032\u0033\u0034\u0035\u0036\u0037\u0038\u0039abcdef":"ghp_\u0061bcdef0123456789"}"#;
+    let input = format!("{unchanged}{escaped}\n");
+    let pager = TranscriptPager::new(PayloadRedactor::new());
+    let page = pager
+        .read_bytes_page(input.as_bytes(), TranscriptCursor::After { byte: 0 })
+        .unwrap();
+    assert!(page.redacted);
+    assert_eq!(page.start_byte, 0);
+    assert_eq!(page.end_byte, input.len() as u64);
+    assert!(page.text.starts_with(unchanged));
+    assert!(!page.text.contains("ghp_0123456789abcdef"));
+    assert!(!page.text.contains("ghp_abcdef0123456789"));
+    assert!(page.text.contains("[REDACTED]"));
+}
+
+#[test]
+fn ipv6_custom_relay_browser_invites_roundtrip_with_bracketed_authority() {
+    let room_id = CollabRoomId::generate().unwrap();
+    let key = CollabRoomKey::generate().unwrap();
+    let url = format_collab_web_link(
+        "wss://[2606:2800:220:1:248:1893:25c8:1946]:9443/prefix",
+        "https://app.example.test",
+        &room_id,
+        &key,
+        None,
+    )
+    .unwrap();
+    let parsed = parse_collab_link(&url).unwrap();
+    assert_eq!(
+        parsed.relay_room_url.host_str(),
+        Some("2606:2800:220:1:248:1893:25c8:1946")
+    );
+    assert_eq!(parsed.relay_room_url.port(), Some(9443));
+    assert_eq!(
+        parsed.relay_room_url.path(),
+        format!("/prefix/r/{room_id}")
+    );
+    assert_eq!(parsed.room_key, key);
+}
+
+#[test]
+fn custom_relay_browser_invite_fragment_secrets_are_redacted_as_one_url_boundary() {
+    let room_id = CollabRoomId::generate().unwrap();
+    let key = CollabRoomKey::generate().unwrap();
+    let key_b64 = key.to_base64url();
+    let invite = format_collab_web_link(
+        "wss://relay.custom.example/prefix",
+        "https://app.example.test",
+        &room_id,
+        &key,
+        None,
+    )
+    .unwrap();
+    let scrubbed = PayloadRedactor::new().redact_str(&invite).unwrap();
+    assert!(scrubbed.redacted);
+    assert!(!scrubbed.value.contains(key_b64.as_str()));
+    assert!(scrubbed.value.contains("#[REDACTED]"));
+}

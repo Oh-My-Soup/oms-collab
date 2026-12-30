@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{CollabError, truncate_utf8_bytes},
-    share::cipher::{SHARE_SEAL_OVERHEAD_BYTES, gzip_bytes},
+    share::cipher::{
+        DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES, SHARE_SEAL_OVERHEAD_BYTES, gzip_bytes,
+    },
 };
 
 /// Hard sealed blob ceiling for the share relay server (`1 MiB`, `CS-37`).
@@ -167,8 +169,8 @@ pub fn trim_snapshot_for_budget(
     budget: ShareBudget,
 ) -> Result<(ShareSnapshot, ShareTrimReport), CollabError> {
     let max_bytes = budget.max_sealed_bytes();
-    let initial_sealed = estimate_sealed_bytes(snapshot)?;
-    if initial_sealed <= max_bytes {
+    let initial_size = measure_snapshot(snapshot)?;
+    if initial_size.fits(max_bytes) {
         return Ok((
             snapshot.clone(),
             ShareTrimReport {
@@ -177,15 +179,15 @@ pub fn trim_snapshot_for_budget(
                 applied_text_cap: None,
                 sub_sessions_dropped: 0,
                 entries_dropped: 0,
-                sealed_bytes: initial_sealed,
+                sealed_bytes: initial_size.sealed,
             },
         ));
     }
 
     let mut working = snapshot.clone();
     let images_stripped = strip_image_payloads(&mut working);
-    let mut current_sealed = estimate_sealed_bytes(&working)?;
-    if current_sealed <= max_bytes {
+    let mut current_size = measure_snapshot(&working)?;
+    if current_size.fits(max_bytes) {
         return Ok((
             working,
             ShareTrimReport {
@@ -194,7 +196,7 @@ pub fn trim_snapshot_for_budget(
                 applied_text_cap: None,
                 sub_sessions_dropped: 0,
                 entries_dropped: 0,
-                sealed_bytes: current_sealed,
+                sealed_bytes: current_size.sealed,
             },
         ));
     }
@@ -203,8 +205,8 @@ pub fn trim_snapshot_for_budget(
     for &cap in TEXT_TRIM_CAPS {
         cap_snapshot_strings(&mut working, cap);
         applied_text_cap = Some(cap);
-        current_sealed = estimate_sealed_bytes(&working)?;
-        if current_sealed <= max_bytes {
+        current_size = measure_snapshot(&working)?;
+        if current_size.fits(max_bytes) {
             return Ok((
                 working,
                 ShareTrimReport {
@@ -213,7 +215,7 @@ pub fn trim_snapshot_for_budget(
                     applied_text_cap,
                     sub_sessions_dropped: 0,
                     entries_dropped: 0,
-                    sealed_bytes: current_sealed,
+                    sealed_bytes: current_size.sealed,
                 },
             ));
         }
@@ -223,8 +225,8 @@ pub fn trim_snapshot_for_budget(
     if !working.sub_sessions.is_empty() {
         sub_sessions_dropped = working.sub_sessions.len();
         working.sub_sessions.clear();
-        current_sealed = estimate_sealed_bytes(&working)?;
-        if current_sealed <= max_bytes {
+        current_size = measure_snapshot(&working)?;
+        if current_size.fits(max_bytes) {
             return Ok((
                 working,
                 ShareTrimReport {
@@ -233,7 +235,7 @@ pub fn trim_snapshot_for_budget(
                     applied_text_cap,
                     sub_sessions_dropped,
                     entries_dropped: 0,
-                    sealed_bytes: current_sealed,
+                    sealed_bytes: current_size.sealed,
                 },
             ));
         }
@@ -248,8 +250,8 @@ pub fn trim_snapshot_for_budget(
         }
         working.entries.drain(..actual_drop);
         entries_dropped = entries_dropped.saturating_add(actual_drop);
-        current_sealed = estimate_sealed_bytes(&working)?;
-        if current_sealed <= max_bytes {
+        current_size = measure_snapshot(&working)?;
+        if current_size.fits(max_bytes) {
             return Ok((
                 working,
                 ShareTrimReport {
@@ -258,30 +260,46 @@ pub fn trim_snapshot_for_budget(
                     applied_text_cap,
                     sub_sessions_dropped,
                     entries_dropped,
-                    sealed_bytes: current_sealed,
+                    sealed_bytes: current_size.sealed,
                 },
             ));
         }
     }
 
+    if current_size.decoded > DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES {
+        return Err(CollabError::DecompressionLimitExceeded {
+            max_bytes: DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES,
+        });
+    }
     Err(CollabError::ShareBudgetExceeded {
-        sealed_bytes: current_sealed,
+        sealed_bytes: current_size.sealed,
         budget_bytes: max_bytes,
     })
 }
 
-/// Exact sealed size `[12B IV][AES-256-GCM(gzip(json))]` for `snapshot`.
-///
-/// AES-256-GCM ciphertext length equals `compressed.len() + 16`, so `compressed.len() + 28`
-/// matches the final sealed blob byte-for-byte.
-pub(crate) fn estimate_sealed_bytes(snapshot: &ShareSnapshot) -> Result<usize, CollabError> {
+struct SnapshotSize {
+    decoded: usize,
+    sealed: usize,
+}
+
+impl SnapshotSize {
+    const fn fits(&self, max_sealed_bytes: usize) -> bool {
+        self.decoded <= DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES && self.sealed <= max_sealed_bytes
+    }
+}
+
+fn measure_snapshot(snapshot: &ShareSnapshot) -> Result<SnapshotSize, CollabError> {
     let json = serde_json::to_vec(snapshot)
         .map_err(|err| CollabError::Protocol(format!("serialize share snapshot failed: {err}")))?;
     let compressed = gzip_bytes(&json)?;
-    compressed
+    let sealed = compressed
         .len()
         .checked_add(SHARE_SEAL_OVERHEAD_BYTES)
-        .ok_or_else(|| CollabError::Protocol("sealed share length overflowed".to_owned()))
+        .ok_or_else(|| CollabError::Protocol("sealed share length overflowed".to_owned()))?;
+    Ok(SnapshotSize {
+        decoded: json.len(),
+        sealed,
+    })
 }
 
 fn strip_image_payloads(snapshot: &mut ShareSnapshot) -> usize {

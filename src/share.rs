@@ -26,6 +26,6 @@ pub use cipher::{
 pub use packager::{PackagedShare, SharePackager};
 pub use publisher::{
     DEFAULT_GITHUB_GISTS_API_URL, DEFAULT_SHARE_URL, GIST_SHARE_FILENAME,
-    MAX_SHARE_PUBLISH_RESPONSE_BYTES, PublishedShare, ShareLink, SharePublishMethod,
-    SharePublishTarget, SharePublisher, SharePublisherConfig,
+    MAX_GIST_CREATE_RESPONSE_BYTES, MAX_SHARE_PUBLISH_RESPONSE_BYTES, PublishedShare, ShareLink,
+    SharePublishMethod, SharePublishTarget, SharePublisher, SharePublisherConfig,
 };

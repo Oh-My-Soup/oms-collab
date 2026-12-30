@@ -17,12 +17,12 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use oms_collab::{
     BLANK_IMAGE_DATA_URL, CollabError, DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES, GIST_MAX_SEALED_BYTES,
-    GIST_SHARE_FILENAME, IMAGE_OMITTED_TEXT, PayloadRedactor, RELAY_MAX_SEALED_BYTES,
-    SHARE_IV_BYTES, SHARE_SEAL_OVERHEAD_BYTES, ShareBudget, ShareCipher, ShareContentBlock,
-    ShareEntry, ShareHeader, ShareKey, ShareLink, SharePackager, SharePublishMethod,
-    SharePublishTarget, SharePublisher, SharePublisherConfig, ShareSnapshot, ShareSubSession,
-    ShareToolSummary, SsrfGuard, SsrfPolicy, SsrfViolationKind, StaticDnsResolver,
-    trim_snapshot_for_budget,
+    GIST_SHARE_FILENAME, IMAGE_OMITTED_TEXT, MAX_GIST_CREATE_RESPONSE_BYTES,
+    MAX_SHARE_PUBLISH_RESPONSE_BYTES, PayloadRedactor, RELAY_MAX_SEALED_BYTES, SHARE_IV_BYTES,
+    SHARE_SEAL_OVERHEAD_BYTES, ShareBudget, ShareCipher, ShareContentBlock, ShareEntry, ShareHeader,
+    ShareKey, ShareLink, SharePackager, SharePublishMethod, SharePublishTarget, SharePublisher,
+    SharePublisherConfig, ShareSnapshot, ShareSubSession, ShareToolSummary, SsrfGuard, SsrfPolicy,
+    SsrfViolationKind, StaticDnsResolver, trim_snapshot_for_budget,
 };
 use oms_contracts::{
     HttpBrokerRequest, HttpBrokerResponse, RedirectPolicy, SecretHandleId, SessionId,
@@ -671,4 +671,79 @@ fn share_packager_redacts_entry_metadata_small_images_and_drops_svg_payloads() {
             text: "[non-raster image omitted from share]".to_owned(),
         }
     );
+}
+
+#[test]
+fn package_trims_compressible_decoded_payload_to_the_unpack_hard_limit() {
+    let snapshot = minimal_snapshot(vec![ShareEntry {
+        id: "decoded-limit".to_owned(),
+        parent_id: None,
+        role: "assistant".to_owned(),
+        timestamp_unix_ms: 1,
+        blocks: vec![ShareContentBlock::Text {
+            text: "A".repeat(DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES + 1),
+        }],
+        provider_payload: None,
+        opaque_extension_data: None,
+    }]);
+    let bundle = SharePackager::default()
+        .package(&snapshot, ShareBudget::Gist5MiB)
+        .unwrap();
+    assert!(bundle.trim_report.truncated);
+    let restored = SharePackager::unpack(
+        &bundle.key,
+        &bundle.sealed_bytes,
+        DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES,
+    )
+    .unwrap();
+    assert!(
+        serde_json::to_vec(&restored).unwrap().len() <= DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES
+    );
+}
+
+#[tokio::test]
+async fn gist_create_accepts_bounded_echoed_content_while_relay_cap_stays_64kib() {
+    let public_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+    let resolver = Arc::new(
+        StaticDnsResolver::new()
+            .with_record("share.example.test", vec![public_ip])
+            .with_record("api.github.example.test", vec![public_ip]),
+    );
+    let guard = SsrfGuard::with_resolver(SsrfPolicy::strict(), resolver);
+    let gist_id = "fedcba9876543210fedcba9876543210";
+    let echoed = "A".repeat(MAX_SHARE_PUBLISH_RESPONSE_BYTES + 1);
+    let response = serde_json::to_vec(&serde_json::json!({
+        "id": gist_id,
+        "html_url": format!("https://gist.example/{gist_id}"),
+        "files": {
+            GIST_SHARE_FILENAME: {
+                "content": echoed,
+                "truncated": true,
+            }
+        }
+    }))
+    .unwrap();
+    assert!(response.len() > MAX_SHARE_PUBLISH_RESPONSE_BYTES);
+    assert!(response.len() < MAX_GIST_CREATE_RESPONSE_BYTES);
+
+    let broker = Arc::new(RecordingPinnedBroker::responding(201, response));
+    let publisher = SharePublisher::new(
+        broker.clone(),
+        guard,
+        SharePublisherConfig::default()
+            .with_server_base_url("https://share.example.test/s")
+            .with_gist_api_url("https://api.github.example.test/gists")
+            .with_gist_secret_handle(SecretHandleId::new("gist_echo_token").unwrap()),
+    )
+    .unwrap();
+    let bundle = SharePackager::default()
+        .package(&minimal_snapshot(Vec::new()), ShareBudget::Gist5MiB)
+        .unwrap();
+    let published = publisher
+        .publish(bundle, SharePublishTarget::Gist)
+        .await
+        .unwrap();
+    assert_eq!(published.link.share_id(), gist_id);
+    assert_eq!(broker.take_calls().len(), 1);
+    assert_eq!(MAX_SHARE_PUBLISH_RESPONSE_BYTES, 64 * 1024);
 }

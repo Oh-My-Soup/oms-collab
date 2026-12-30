@@ -20,7 +20,11 @@ use zeroize::Zeroizing;
 
 use crate::{
     error::CollabError,
-    share::{budget::ShareBudget, cipher::ShareKey, packager::PackagedShare},
+    share::{
+        budget::{GIST_MAX_SEALED_BYTES, ShareBudget},
+        cipher::ShareKey,
+        packager::PackagedShare,
+    },
     ssrf::{
         BrokerFencingEpochs, BrokerSecretInjection, DEFAULT_HTTP_TIMEOUT_MS, PinnedHttpRequest,
         SsrfGuard,
@@ -36,8 +40,13 @@ pub const DEFAULT_GITHUB_GISTS_API_URL: &str = "https://api.github.com/gists";
 /// Filename written inside encrypted secret GitHub Gists so the viewer identifies it.
 pub const GIST_SHARE_FILENAME: &str = "session.ompshare.txt";
 
-/// Hard response size ceiling for upload API replies (`64 KiB`, `CS-37`).
+/// Hard response size ceiling for relay upload replies (`64 KiB`, `CS-37`).
 pub const MAX_SHARE_PUBLISH_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Bounded Gist-create response ceiling. GitHub-compatible servers may echo one base64 file
+/// plus response metadata even when marking that file truncated.
+pub const MAX_GIST_CREATE_RESPONSE_BYTES: usize =
+    ((GIST_MAX_SEALED_BYTES + 2) / 3) * 4 + 512 * 1024;
 
 /// Zero-knowledge encrypted share link (`<viewer_base>/<share_id>#<base64url_key>`).
 ///
@@ -500,7 +509,7 @@ impl SharePublisher {
                         credential_scope: self.config.credential_scope.clone(),
                     }),
                     timeout_ms: self.config.timeout_ms,
-                    max_response_bytes: MAX_SHARE_PUBLISH_RESPONSE_BYTES,
+                    max_response_bytes: MAX_GIST_CREATE_RESPONSE_BYTES,
                     epochs: self.config.epochs,
                 },
             )

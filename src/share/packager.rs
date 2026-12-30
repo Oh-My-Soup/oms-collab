@@ -18,7 +18,10 @@ use crate::{
             ShareBudget, ShareContentBlock, ShareEntry, ShareHeader, ShareSnapshot,
             ShareSubSession, ShareToolSummary, ShareTrimReport, trim_snapshot_for_budget,
         },
-        cipher::{DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES, ShareCipher, ShareKey},
+        cipher::{
+            DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES, SHARE_SEAL_OVERHEAD_BYTES, ShareCipher,
+            ShareKey, gzip_bytes,
+        },
     },
 };
 
@@ -88,7 +91,8 @@ impl SharePackager {
     ) -> Result<PackagedShare, CollabError> {
         let (redacted_snapshot, mut redacted, dropped_opaque_fields) =
             self.redact_snapshot(snapshot)?;
-        let (trimmed_snapshot, trim_report) = trim_snapshot_for_budget(&redacted_snapshot, budget)?;
+        let (trimmed_snapshot, mut trim_report) =
+            trim_snapshot_for_budget(&redacted_snapshot, budget)?;
 
         let json = serde_json::to_vec(&trimmed_snapshot)
             .map_err(|err| CollabError::Protocol(format!("serialize share JSON failed: {err}")))?;
@@ -104,18 +108,29 @@ impl SharePackager {
                     ))
                 })?;
         }
-
-        let key = ShareKey::generate()?;
-        let cipher = ShareCipher::new(key.clone());
-        let sealed_bytes = cipher.seal_gzip(&final_pass.value)?;
-
+        if final_pass.value.len() > DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES {
+            return Err(CollabError::DecompressionLimitExceeded {
+                max_bytes: DEFAULT_MAX_DECOMPRESSED_SHARE_BYTES,
+            });
+        }
+        let compressed = gzip_bytes(&final_pass.value)?;
+        let exact_sealed_bytes = compressed
+            .len()
+            .checked_add(SHARE_SEAL_OVERHEAD_BYTES)
+            .ok_or_else(|| CollabError::Protocol("sealed share length overflowed".to_owned()))?;
         let max_bytes = budget.max_sealed_bytes();
-        if sealed_bytes.len() > max_bytes {
+        if exact_sealed_bytes > max_bytes {
             return Err(CollabError::ShareBudgetExceeded {
-                sealed_bytes: sealed_bytes.len(),
+                sealed_bytes: exact_sealed_bytes,
                 budget_bytes: max_bytes,
             });
         }
+        trim_report.sealed_bytes = exact_sealed_bytes;
+
+        // Generate key material only after both exact decoded and sealed limits are known to fit.
+        let key = ShareKey::generate()?;
+        let cipher = ShareCipher::new(key.clone());
+        let sealed_bytes = cipher.seal(&compressed)?;
 
         Ok(PackagedShare {
             key,

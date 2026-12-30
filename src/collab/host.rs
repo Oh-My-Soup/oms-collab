@@ -148,6 +148,16 @@ pub struct CollabHost {
     closed: bool,
 }
 
+struct StagedBroadcastRotation {
+    broadcast_key: CollabRoomKey,
+    broadcast_key_epoch: u64,
+    broadcast_cipher: CollabEnvelopeCipher,
+    next_enqueue_order: u64,
+    broadcast_queue: VecDeque<QueuedBroadcast>,
+    pending_revocation_state: Option<QueuedBroadcast>,
+    rekeys: Vec<(u32, CollabEnvelopeCipher, QueuedDelivery)>,
+}
+
 impl fmt::Debug for CollabHost {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -314,21 +324,21 @@ impl CollabHost {
     /// used to join or rejoin the room. If a guest is currently connected under this invite,
     /// that guest is also removed and remaining peers are rekeyed.
     pub fn revoke_invite(&mut self, invite_id: &CollabInviteId) -> Result<bool, CollabError> {
-        let (was_active, active_peer) = {
-            let Some(record) = self.issued_invites.get_mut(invite_id) else {
-                return Ok(false);
-            };
-            let was_active = !record.revoked;
-            record.revoked = true;
-            (was_active, record.claimed_by_peer)
+        let Some(record) = self.issued_invites.get(invite_id) else {
+            return Ok(false);
         };
-        if let Some(peer_id) = active_peer {
+        if record.revoked {
+            return Ok(false);
+        }
+        if let Some(peer_id) = record.claimed_by_peer {
             if self.participants.contains_key(&peer_id) {
-                let _ = self.remove_guest(peer_id)?;
-                return Ok(true);
+                return self.remove_guest(peer_id);
             }
         }
-        Ok(was_active)
+        if let Some(record) = self.issued_invites.get_mut(invite_id) {
+            record.revoked = true;
+        }
+        Ok(true)
     }
 
     /// Snapshot of all current participants (host + connected guests).
@@ -461,12 +471,21 @@ impl CollabHost {
                 "cannot remove host peer id 0".to_owned(),
             ));
         }
-        let existed = self.participants.remove(&peer_id).is_some();
-        let removed_session = self.peer_sessions.remove(&peer_id);
-        if !existed {
+        if !self.participants.contains_key(&peer_id) {
             return Ok(false);
         }
 
+        // Stage every fallible rotation, rekey, redaction, and re-sealing operation against the
+        // projected post-removal roster before changing any participant or credential state.
+        let staged_rotation = if self.closed {
+            None
+        } else {
+            Some(self.stage_broadcast_rotation(peer_id)?)
+        };
+
+        // Atomic commit: from here onward every operation is infallible.
+        let _ = self.participants.remove(&peer_id);
+        let removed_session = self.peer_sessions.remove(&peer_id);
         if let Some(session) = removed_session {
             if let Some(invite) = self.issued_invites.get_mut(&session.invite_id) {
                 invite.revoked = true;
@@ -479,9 +498,8 @@ impl CollabHost {
         if self.revoked_peers.len() < MAX_REVOKED_CREDENTIALS {
             self.revoked_peers.insert(peer_id);
         }
-
-        if !self.closed {
-            self.rotate_broadcast_key_and_rekey_peers()?;
+        if let Some(rotation) = staged_rotation {
+            self.commit_broadcast_rotation(rotation);
         }
         Ok(true)
     }
@@ -632,7 +650,10 @@ impl CollabHost {
         }
     }
 
-    fn rotate_broadcast_key_and_rekey_peers(&mut self) -> Result<(), CollabError> {
+    fn stage_broadcast_rotation(
+        &self,
+        removed_peer_id: u32,
+    ) -> Result<StagedBroadcastRotation, CollabError> {
         let new_epoch = self
             .broadcast_key_epoch
             .checked_add(1)
@@ -643,13 +664,15 @@ impl CollabHost {
 
         let mut next_order = self.next_enqueue_order;
 
-        // 1. Stage a fresh Rekey envelope for every active peer before any state mutation so
-        //    every peer's Rekey receives an enqueue_order strictly below all re-sealed and newly
-        //    emitted broadcasts under `new_epoch`.
+        // Stage each remaining peer's fresh Rekey before any post-removal broadcast.
         let mut staged_rekeys: Vec<(u32, CollabEnvelopeCipher, QueuedDelivery)> =
-            Vec::with_capacity(self.peer_sessions.len());
+            Vec::with_capacity(self.peer_sessions.len().saturating_sub(1));
         let mut staged_peer_queued_total: usize = 0;
-        for (&peer_id, session) in &self.peer_sessions {
+        for (&peer_id, session) in self
+            .peer_sessions
+            .iter()
+            .filter(|(peer_id, _)| **peer_id != removed_peer_id)
+        {
             let order = allocate_staged_order(&mut next_order)?;
             let mut next_h2g_cipher = session.h2g_cipher.clone();
             let envelope = self.seal_peer_unicast_envelope(
@@ -674,12 +697,8 @@ impl CollabHost {
                 .saturating_add(session.non_rekey_queued_len().saturating_add(1));
         }
 
-        // 2. Atomically coalesce superseded-epoch broadcasts:
-        //    - Remove superseded `State` snapshots (replaced by the authoritative post-revocation
-        //      `State` below).
-        //    - Re-seal remaining undrained non-`State` broadcasts (`Entry`, `Event`, `UiRequest`,
-        //      `UiRequestEnd`, `Notice`) under `new_epoch` with enqueue_orders strictly AFTER all
-        //      peer `Rekey` envelopes so zero superseded-epoch frames can remain queued.
+        // Re-seal every undrained non-State broadcast under the projected epoch. Superseded
+        // State frames are replaced by one authoritative projected roster below.
         let staged_capacity = self
             .broadcast_queue
             .len()
@@ -709,10 +728,6 @@ impl CollabHost {
             });
         }
 
-        // 3. Always stage the authoritative post-revocation `State` snapshot under `new_epoch`:
-        //    store it in `next_broadcast_queue` when capacity permits, or hold it in the
-        //    dedicated `O(1)` coalesced `pending_revocation_state` slot when the queue is full of
-        //    non-`State` frames so roster removal is never silently dropped.
         let queued_messages = u32::try_from(
             next_broadcast_queue
                 .len()
@@ -726,7 +741,12 @@ impl CollabHost {
             queued_messages,
             model: self.model.clone(),
             active_run_id: self.active_run_id,
-            participants: self.participants(),
+            participants: self
+                .participants
+                .iter()
+                .filter(|(peer_id, _)| **peer_id != removed_peer_id)
+                .map(|(_, participant)| participant.clone())
+                .collect(),
         };
         let redacted_plaintext =
             self.serialize_and_redact_broadcast(HostCollabFrame::State { state })?;
@@ -754,22 +774,31 @@ impl CollabHost {
                 Some(state_broadcast)
             };
 
-        // 4. Atomic commit: every fallible step succeeded; apply key, epoch, queues, and
-        //    coalesced per-peer `Rekey` frames in one infallible pass.
-        self.broadcast_key = new_broadcast_key;
-        self.broadcast_key_epoch = new_epoch;
-        self.broadcast_cipher = next_broadcast_cipher;
-        self.next_enqueue_order = next_order;
-        self.broadcast_queue = next_broadcast_queue;
-        self.pending_revocation_state = next_pending_revocation_state;
+        Ok(StagedBroadcastRotation {
+            broadcast_key: new_broadcast_key,
+            broadcast_key_epoch: new_epoch,
+            broadcast_cipher: next_broadcast_cipher,
+            next_enqueue_order: next_order,
+            broadcast_queue: next_broadcast_queue,
+            pending_revocation_state: next_pending_revocation_state,
+            rekeys: staged_rekeys,
+        })
+    }
+
+    fn commit_broadcast_rotation(&mut self, rotation: StagedBroadcastRotation) {
+        self.broadcast_key = rotation.broadcast_key;
+        self.broadcast_key_epoch = rotation.broadcast_key_epoch;
+        self.broadcast_cipher = rotation.broadcast_cipher;
+        self.next_enqueue_order = rotation.next_enqueue_order;
+        self.broadcast_queue = rotation.broadcast_queue;
+        self.pending_revocation_state = rotation.pending_revocation_state;
         let max_queue = self.config.max_outbound_queue;
-        for (peer_id, next_h2g_cipher, rekey_queued) in staged_rekeys {
+        for (peer_id, next_h2g_cipher, rekey_queued) in rotation.rekeys {
             if let Some(session) = self.peer_sessions.get_mut(&peer_id) {
                 session.h2g_cipher = next_h2g_cipher;
                 session.replace_rekey(rekey_queued, max_queue);
             }
         }
-        Ok(())
     }
 
     fn earliest_key_install_barrier_order(&self) -> Option<u64> {

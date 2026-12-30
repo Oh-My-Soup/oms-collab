@@ -10,7 +10,7 @@
 //! secrets cannot be completely scrubbed within the hard pass/span limits, redaction
 //! fails closed with [`CollabError::RedactionFailed`].
 
-use std::fmt;
+use std::{fmt, ops::Range};
 
 use oms_redaction_kernel::{
     LiteralRule, RedactionKernelError, VerifiedMultiLiteralRedactor, redact_multi_whole_exec,
@@ -231,6 +231,57 @@ impl PayloadRedactor {
         self.redact_json_recursive(value, 0)
     }
 
+    /// Scrub complete JSONL records structurally so escaped credentials in decoded object keys
+    /// and string values cannot evade detection. Records with no replacements retain their exact
+    /// original bytes; changed records are re-encoded while caller-owned file offsets stay intact.
+    pub(crate) fn redact_jsonl_records(
+        &self,
+        input: &str,
+    ) -> Result<RedactionOutput<String>, CollabError> {
+        let mut output = String::with_capacity(input.len());
+        let mut any_redacted = false;
+        for raw_record in input.split_inclusive('\n') {
+            let (record, ending) = if let Some(body) = raw_record.strip_suffix("\r\n") {
+                (body, "\r\n")
+            } else if let Some(body) = raw_record.strip_suffix('\n') {
+                (body, "\n")
+            } else {
+                (raw_record, "")
+            };
+            if record.is_empty() {
+                output.push_str(raw_record);
+                continue;
+            }
+            match serde_json::from_str::<Value>(record) {
+                Ok(value) => {
+                    let scrubbed = self.redact_json_value(&value)?;
+                    if scrubbed.redacted {
+                        let encoded = serde_json::to_string(&scrubbed.value).map_err(|err| {
+                            CollabError::RedactionFailed(format!(
+                                "failed to encode redacted JSONL record: {err}"
+                            ))
+                        })?;
+                        output.push_str(&encoded);
+                        output.push_str(ending);
+                        any_redacted = true;
+                    } else {
+                        output.push_str(raw_record);
+                    }
+                }
+                Err(_) => {
+                    let scrubbed = self.redact_str(record)?;
+                    output.push_str(&scrubbed.value);
+                    output.push_str(ending);
+                    any_redacted |= scrubbed.redacted;
+                }
+            }
+        }
+        Ok(RedactionOutput {
+            value: output,
+            redacted: any_redacted,
+        })
+    }
+
     fn redact_json_recursive(
         &self,
         value: &Value,
@@ -332,6 +383,9 @@ impl RuleCollector {
 
     /// Record a detected secret span, chunking spans `> MAX_REDACTION_PATTERN_BYTES` safely
     /// up to [`MAX_CHUNKED_SECRET_SPAN_BYTES`] and failing closed beyond that ceiling.
+    ///
+    /// All chunks from one span are reserved atomically. A capacity boundary can therefore
+    /// never redact only the PEM header/prefix and make the unredacted remainder undetectable.
     fn push_span(&mut self, span: &[u8]) {
         if self.fatal_error.is_some() || span.len() < MIN_REDACTED_SECRET_BYTES {
             return;
@@ -343,66 +397,67 @@ impl RuleCollector {
             )));
             return;
         }
+
+        let mut chunks: Vec<&[u8]> = Vec::new();
         if span.len() <= MAX_REDACTION_PATTERN_BYTES {
-            self.push_single_chunk(span);
-            return;
-        }
-
-        // Split oversized secret spans (e.g. 8192-bit PEM private keys) into valid UTF-8
-        // bounded chunks so every byte is scrubbed through oms-redaction-kernel.
-        let mut start: usize = 0;
-        while start < span.len() {
-            let remaining = span.len().saturating_sub(start);
-            let mut end = if remaining <= MAX_REDACTION_PATTERN_BYTES {
-                span.len()
-            } else {
-                let candidate = start.saturating_add(MAX_REDACTION_PATTERN_BYTES);
-                // Avoid leaving a trailing fragment shorter than MIN_REDACTED_SECRET_BYTES.
-                let tail_after = span.len().saturating_sub(candidate);
-                if tail_after < MIN_REDACTED_SECRET_BYTES {
-                    span.len().saturating_sub(MIN_REDACTED_SECRET_BYTES)
+            chunks.push(span);
+        } else {
+            let mut start: usize = 0;
+            while start < span.len() {
+                let remaining = span.len().saturating_sub(start);
+                let mut end = if remaining <= MAX_REDACTION_PATTERN_BYTES {
+                    span.len()
                 } else {
-                    candidate
+                    let candidate = start.saturating_add(MAX_REDACTION_PATTERN_BYTES);
+                    let tail_after = span.len().saturating_sub(candidate);
+                    if tail_after < MIN_REDACTED_SECRET_BYTES {
+                        span.len().saturating_sub(MIN_REDACTED_SECRET_BYTES)
+                    } else {
+                        candidate
+                    }
+                };
+                while end > start
+                    && end < span.len()
+                    && span
+                        .get(end)
+                        .is_some_and(|byte| (byte & 0b1100_0000) == 0b1000_0000)
+                {
+                    end = end.saturating_sub(1);
                 }
-            };
-            // Back off to a UTF-8 character boundary when cutting inside valid UTF-8.
-            while end > start
-                && end < span.len()
-                && span
-                    .get(end)
-                    .is_some_and(|byte| (byte & 0b1100_0000) == 0b1000_0000)
-            {
-                end = end.saturating_sub(1);
+                if end.saturating_sub(start) < MIN_REDACTED_SECRET_BYTES {
+                    self.fatal_error = Some(CollabError::RedactionFailed(
+                        "unable to split oversized secret span on valid UTF-8 boundary".to_owned(),
+                    ));
+                    return;
+                }
+                if let Some(chunk) = span.get(start..end) {
+                    chunks.push(chunk);
+                }
+                start = end;
             }
-            if end.saturating_sub(start) < MIN_REDACTED_SECRET_BYTES {
-                self.fatal_error = Some(CollabError::RedactionFailed(
-                    "unable to split oversized secret span on valid UTF-8 boundary".to_owned(),
-                ));
-                return;
-            }
-            if let Some(chunk) = span.get(start..end) {
-                self.push_single_chunk(chunk);
-            }
-            start = end;
         }
-    }
 
-    fn push_single_chunk(&mut self, chunk: &[u8]) {
-        if self
-            .rules
-            .iter()
-            .any(|existing| existing.pattern.as_slice() == chunk)
-        {
-            return;
+        let mut new_chunks: Vec<&[u8]> = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let already_present = self
+                .rules
+                .iter()
+                .any(|existing| existing.pattern.as_slice() == chunk)
+                || new_chunks.contains(&chunk);
+            if !already_present {
+                new_chunks.push(chunk);
+            }
         }
-        if self.rules.len() >= self.max_rules {
+        if self.rules.len().saturating_add(new_chunks.len()) > self.max_rules {
             self.more_detected = true;
             return;
         }
-        self.rules.push(LiteralRule::new(
-            chunk.to_vec(),
-            REDACTED_MARKER.as_bytes().to_vec(),
-        ));
+        for chunk in new_chunks {
+            self.rules.push(LiteralRule::new(
+                chunk.to_vec(),
+                REDACTED_MARKER.as_bytes().to_vec(),
+            ));
+        }
     }
 
     fn finish(self) -> Result<BuiltinRuleScan, CollabError> {
@@ -631,56 +686,93 @@ pub(crate) fn match_jwt_prefix(bytes: &[u8]) -> Option<usize> {
     Some(total)
 }
 
-fn scan_url_credentials_and_fragments(input: &[u8], collector: &mut RuleCollector) {
+
+#[derive(Debug)]
+pub(crate) struct ParsedUrlToken {
+    pub(crate) len: usize,
+    pub(crate) userinfo: Option<Range<usize>>,
+    pub(crate) fragment: Option<Range<usize>>,
+}
+
+/// Parse one HTTP/WebSocket URL token at `start`, retaining bracketed IPv6 authorities while
+/// stopping at surrounding prose/JSON delimiters.
+pub(crate) fn parse_url_token(input: &[u8], start: usize) -> Option<ParsedUrlToken> {
     const SCHEMES: &[&[u8]] = &[b"https://", b"http://", b"wss://", b"ws://"];
+    let rest = input.get(start..)?;
+    let scheme_len = SCHEMES
+        .iter()
+        .find(|scheme| starts_with_ignore_ascii_case(rest, scheme))?
+        .len();
+    let mut cursor = scheme_len;
+    let mut inside_ipv6_brackets = false;
+    while let Some(&byte) = rest.get(cursor) {
+        if byte.is_ascii_whitespace() || matches!(byte, b'"' | b'\'' | b'<' | b'>' | b')') {
+            break;
+        }
+        if byte == b'[' {
+            inside_ipv6_brackets = true;
+        } else if byte == b']' {
+            if inside_ipv6_brackets {
+                inside_ipv6_brackets = false;
+            } else {
+                break;
+            }
+        }
+        cursor = cursor.saturating_add(1);
+    }
+    if cursor <= scheme_len {
+        return None;
+    }
+    let token = rest.get(..cursor)?;
+    let authority_end = token
+        .iter()
+        .enumerate()
+        .skip(scheme_len)
+        .find(|(_, byte)| matches!(**byte, b'/' | b'?' | b'#'))
+        .map_or(cursor, |(index, _)| index);
+    let authority = token.get(scheme_len..authority_end).unwrap_or(&[]);
+    let userinfo = authority
+        .iter()
+        .rposition(|byte| *byte == b'@')
+        .filter(|at| *at > 0)
+        .map(|at| scheme_len..scheme_len.saturating_add(at));
+    let fragment = token
+        .iter()
+        .position(|byte| *byte == b'#')
+        .and_then(|hash| {
+            let start = hash.saturating_add(1);
+            (start < cursor).then_some(start..cursor)
+        });
+    Some(ParsedUrlToken {
+        len: cursor,
+        userinfo,
+        fragment,
+    })
+}
+
+fn scan_url_credentials_and_fragments(input: &[u8], collector: &mut RuleCollector) {
     let mut pos: usize = 0;
     while pos < input.len() {
-        let rest = input.get(pos..).unwrap_or(&[]);
-        let scheme_len = SCHEMES
-            .iter()
-            .find(|scheme| starts_with_ignore_ascii_case(rest, scheme))
-            .map(|scheme| scheme.len());
-        let Some(scheme_len) = scheme_len else {
+        let Some(parsed) = parse_url_token(input, pos) else {
             pos = pos.saturating_add(1);
             continue;
         };
-
-        let after_scheme = rest.get(scheme_len..).unwrap_or(&[]);
-        let url_len = after_scheme
-            .iter()
-            .take_while(|byte| {
-                !byte.is_ascii_whitespace()
-                    && !matches!(**byte, b'"' | b'\'' | b'<' | b'>' | b')' | b']')
-            })
-            .count();
-        let url_tail = after_scheme.get(..url_len).unwrap_or(&[]);
-
-        // Check embedded userinfo before the first `/`, `?`, or `#`.
-        let authority_len = url_tail
-            .iter()
-            .take_while(|byte| !matches!(**byte, b'/' | b'?' | b'#'))
-            .count();
-        let authority = url_tail.get(..authority_len).unwrap_or(&[]);
-        if let Some(at_idx) = authority.iter().position(|byte| *byte == b'@') {
-            if let Some(userinfo) = authority.get(..at_idx) {
-                if userinfo.contains(&b':') {
-                    collector.push_span(userinfo);
-                }
+        let token = input
+            .get(pos..pos.saturating_add(parsed.len))
+            .unwrap_or(&[]);
+        if let Some(range) = parsed.userinfo {
+            if let Some(userinfo) = token.get(range) {
+                collector.push_span(userinfo);
             }
         }
-
-        // Check `#fragment` secrets (base64url key material >= 20 chars).
-        if let Some(hash_idx) = url_tail.iter().position(|byte| *byte == b'#') {
-            let frag = url_tail.get(hash_idx.saturating_add(1)..).unwrap_or(&[]);
-            if frag.len() >= 20 && frag.iter().all(|byte| is_base64url_or_sep(*byte)) {
-                collector.push_span(frag);
+        if let Some(range) = parsed.fragment {
+            if let Some(fragment) = token.get(range) {
+                collector.push_span(fragment);
             }
         }
-
-        pos = pos.saturating_add(scheme_len).saturating_add(url_len);
+        pos = pos.saturating_add(parsed.len);
     }
 }
-
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
@@ -710,8 +802,4 @@ const fn is_header_token_byte(byte: u8) -> bool {
 
 const fn is_jwt_segment_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
-}
-
-const fn is_base64url_or_sep(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/')
 }

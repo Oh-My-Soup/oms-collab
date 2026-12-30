@@ -205,8 +205,9 @@ impl TranscriptPager {
             }
         };
 
-        // Mandatory oms-redaction-kernel pass BEFORE returning text for encryption (CS-55).
-        let scrubbed = self.redactor.redact_str(&raw_page.text)?;
+        // Parse and redact complete JSONL records before returning text for encryption. This
+        // catches credentials hidden behind JSON escapes while preserving untouched raw records.
+        let scrubbed = self.redactor.redact_jsonl_records(&raw_page.text)?;
         Ok(TranscriptPage {
             text: scrubbed.value,
             start_byte: raw_page.start_byte,

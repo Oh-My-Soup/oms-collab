@@ -927,8 +927,9 @@ fn large_snapshot_over_255_chunks_streams_via_ack_pacing_without_starving_active
             ) && (!events.is_empty()
                 || matches!(
                     joining_guest.phase(),
-                    GuestSyncPhase::SyncingSnapshot { received_chunks, .. }
-                        if received_chunks as usize > delivered_chunks
+                    GuestSyncPhase::SyncingSnapshot {
+                        next_chunk_index, ..
+                    } if next_chunk_index as usize > delivered_chunks
                 ))
             {
                 delivered_chunks += 1;
@@ -2310,4 +2311,63 @@ fn broadcast_first_split_drain_holds_new_epoch_broadcasts_until_all_peer_rekeys_
     assert_eq!(final_host_only.len(), 1);
     assert_eq!(final_host_only[0].envelope.key_epoch, 5);
     assert_eq!(host.queued_outbound_len(), 0);
+}
+
+#[test]
+fn failed_guest_removal_and_invite_revocation_leave_peer_active_and_retryable() {
+    let mut host = new_host(CollabRole::Control);
+    let link = host.invite_link(CollabRole::Control).unwrap();
+    let invite_id = link.invite_id().unwrap();
+    let mut guest =
+        CollabGuest::connect(link, CollabGuestConfig::new(9, "atomic-peer").unwrap()).unwrap();
+    for hello in guest.drain_outbound() {
+        host.handle_sealed_guest_envelope(&hello.envelope, &[])
+            .unwrap();
+    }
+    for delivery in host.drain_peer_outbound(9) {
+        guest
+            .handle_sealed_host_envelope(&delivery.envelope)
+            .unwrap();
+    }
+    assert_eq!(guest.phase(), GuestSyncPhase::Live);
+    for ack in guest.drain_outbound() {
+        host.handle_sealed_guest_envelope(&ack.envelope, &[])
+            .unwrap();
+    }
+
+    let oversized_pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----",
+        "A".repeat(oms_collab::MAX_CHUNKED_SECRET_SPAN_BYTES + 1)
+    );
+    assert!(matches!(
+        host.update_streaming_state(false, None, Some(oversized_pem)),
+        Err(CollabError::RedactionFailed(_))
+    ));
+    assert!(matches!(
+        host.remove_guest(9),
+        Err(CollabError::RedactionFailed(_))
+    ));
+    assert!(matches!(
+        host.revoke_invite(&invite_id),
+        Err(CollabError::RedactionFailed(_))
+    ));
+    assert_eq!(host.broadcast_key_epoch(), 1);
+    assert!(host.participants().iter().any(|peer| peer.peer_id == 9));
+    assert_eq!(host.queued_outbound_len(), 0);
+
+    guest.send_prompt("still active", false).unwrap();
+    let prompt = guest.drain_outbound();
+    assert!(matches!(
+        host.handle_sealed_guest_envelope(&prompt[0].envelope, &[]),
+        Ok(HostGuestAction::EngineCommand {
+            from_peer_id: 9,
+            ..
+        })
+    ));
+
+    host.update_streaming_state(false, None, Some("safe-model".to_owned()))
+        .unwrap();
+    assert!(host.revoke_invite(&invite_id).unwrap());
+    assert!(!host.participants().iter().any(|peer| peer.peer_id == 9));
+    assert_eq!(host.broadcast_key_epoch(), 2);
 }

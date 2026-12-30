@@ -75,7 +75,7 @@ pub enum GuestSyncPhase {
     /// Accumulating `snapshot-chunk` frames until `is_final == true`.
     SyncingSnapshot {
         expected_entries: u32,
-        received_chunks: u32,
+        next_chunk_index: u32,
     },
     /// Replica is synchronized and applying live frames in order.
     Live,
@@ -449,7 +449,7 @@ impl CollabGuest {
                 self.held_frames.clear();
                 self.phase = GuestSyncPhase::SyncingSnapshot {
                     expected_entries: entry_count,
-                    received_chunks: 0,
+                    next_chunk_index: 0,
                 };
                 Ok(Vec::new())
             }
@@ -481,17 +481,27 @@ impl CollabGuest {
                 Ok(Vec::new())
             }
             HostCollabFrame::SnapshotChunk {
-                entries, is_final, ..
+                chunk_index,
+                entries,
+                is_final,
             } => {
                 let GuestSyncPhase::SyncingSnapshot {
                     expected_entries,
-                    received_chunks,
+                    next_chunk_index,
                 } = self.phase
                 else {
                     return Err(CollabError::Protocol(
                         "received snapshot-chunk outside SyncingSnapshot phase".to_owned(),
                     ));
                 };
+                if chunk_index != next_chunk_index {
+                    return Err(CollabError::Protocol(format!(
+                        "snapshot chunk index {chunk_index} != next required index {next_chunk_index}"
+                    )));
+                }
+                let next_chunk_index = next_chunk_index.checked_add(1).ok_or_else(|| {
+                    CollabError::CapacityExceeded("snapshot chunk counter overflow".to_owned())
+                })?;
                 let new_total = self
                     .pending_entries
                     .len()
@@ -499,18 +509,27 @@ impl CollabGuest {
                     .ok_or_else(|| {
                         CollabError::CapacityExceeded("snapshot entry count overflow".to_owned())
                     })?;
-                if new_total > MAX_SNAPSHOT_ENTRIES {
+                let expected_total = usize::try_from(expected_entries).unwrap_or(usize::MAX);
+                if new_total > expected_total || new_total > MAX_SNAPSHOT_ENTRIES {
                     return Err(CollabError::CapacityExceeded(format!(
-                        "snapshot exceeded cap of {MAX_SNAPSHOT_ENTRIES} entries"
+                        "snapshot accumulated {new_total} entries, exceeding announced count {expected_entries} or cap {MAX_SNAPSHOT_ENTRIES}"
                     )));
                 }
-                self.pending_entries.extend(entries);
-                let next_chunks = received_chunks.checked_add(1).ok_or_else(|| {
-                    CollabError::CapacityExceeded("snapshot chunk counter overflow".to_owned())
-                })?;
+                if is_final && new_total != expected_total {
+                    return Err(CollabError::Protocol(format!(
+                        "final snapshot chunk produced {new_total} entries, expected {expected_entries}"
+                    )));
+                }
+                if !is_final && new_total == expected_total {
+                    return Err(CollabError::Protocol(
+                        "snapshot reached announced entry count before final chunk".to_owned(),
+                    ));
+                }
+
                 self.enqueue_guest_frame(GuestCollabFrame::SnapshotAck {
-                    chunks_received: next_chunks,
+                    chunks_received: next_chunk_index,
                 })?;
+                self.pending_entries.extend(entries);
 
                 if is_final {
                     self.entries = std::mem::take(&mut self.pending_entries);
@@ -527,7 +546,7 @@ impl CollabGuest {
                 } else {
                     self.phase = GuestSyncPhase::SyncingSnapshot {
                         expected_entries,
-                        received_chunks: next_chunks,
+                        next_chunk_index,
                     };
                     Ok(Vec::new())
                 }
@@ -689,5 +708,162 @@ fn validate_host_frame_channel(
         _ => Err(CollabError::Protocol(format!(
             "host frame is not permitted on channel {channel:?}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::{BranchId, SessionId};
+
+    use super::*;
+    use crate::collab::{
+        crypto::{CollabRoomKey, CollabWriteToken},
+        identity::CollabInviteId,
+        link::{
+            CollabLinkAuth, format_authenticated_collab_link, parse_collab_link,
+        },
+    };
+
+    fn snapshot_entry(id: &str) -> CollabEntry {
+        CollabEntry {
+            id: id.to_owned(),
+            parent_id: None,
+            entry_type: "message".to_owned(),
+            timestamp_unix_ms: 1,
+            content: id.to_owned(),
+            metadata: None,
+        }
+    }
+
+    fn syncing_guest(expected_entries: u32) -> CollabGuest {
+        let host_signing = CollabSigningKey::generate().unwrap();
+        let host_dh = CollabDhSecret::generate().unwrap();
+        let invite_key = CollabRoomKey::generate().unwrap();
+        let auth = CollabLinkAuth {
+            host_public_key: host_signing.verifying_key(),
+            host_dh_public: host_dh.public_key(),
+            invite_id: CollabInviteId::generate().unwrap(),
+        };
+        let raw = format_authenticated_collab_link(
+            "wss://relay.example.test",
+            &crate::collab::crypto::CollabRoomId::generate().unwrap(),
+            &invite_key,
+            None::<&CollabWriteToken>,
+            &auth,
+        )
+        .unwrap();
+        let mut guest = CollabGuest::connect(
+            parse_collab_link(&raw).unwrap(),
+            CollabGuestConfig::new(7, "snapshot-test").unwrap(),
+        )
+        .unwrap();
+        let _hello = guest.drain_outbound();
+        guest
+            .apply_host_frame(HostCollabFrame::Welcome {
+                proto: COLLAB_PROTO,
+                assigned_peer_id: 7,
+                role: CollabRole::ViewOnly,
+                state: CollabSessionState {
+                    session_id: SessionId::new(1),
+                    branch_id: BranchId::new(1),
+                    is_streaming: false,
+                    queued_messages: 0,
+                    model: None,
+                    active_run_id: None,
+                    participants: Vec::new(),
+                },
+                entry_count: expected_entries,
+                key_epoch: 1,
+                broadcast_key: crate::collab::protocol::WireBroadcastKey::from_key(
+                    &CollabRoomKey::generate().unwrap(),
+                ),
+            })
+            .unwrap();
+        guest
+    }
+
+    #[test]
+    fn snapshot_chunks_reject_gaps_duplicates_and_reordering_before_mutation() {
+        let mut guest = syncing_guest(2);
+        assert!(matches!(
+            guest.apply_host_frame(HostCollabFrame::SnapshotChunk {
+                chunk_index: 1,
+                entries: vec![snapshot_entry("gap")],
+                is_final: false,
+            }),
+            Err(CollabError::Protocol(_))
+        ));
+        assert!(guest.pending_entries.is_empty());
+        assert!(guest.drain_outbound().is_empty());
+
+        guest
+            .apply_host_frame(HostCollabFrame::SnapshotChunk {
+                chunk_index: 0,
+                entries: vec![snapshot_entry("first")],
+                is_final: false,
+            })
+            .unwrap();
+        let _ack = guest.drain_outbound();
+        assert!(matches!(
+            guest.apply_host_frame(HostCollabFrame::SnapshotChunk {
+                chunk_index: 0,
+                entries: vec![snapshot_entry("duplicate")],
+                is_final: true,
+            }),
+            Err(CollabError::Protocol(_))
+        ));
+        assert_eq!(guest.pending_entries, vec![snapshot_entry("first")]);
+        assert!(guest.drain_outbound().is_empty());
+    }
+
+    #[test]
+    fn snapshot_final_chunk_requires_exact_announced_entry_count() {
+        let mut guest = syncing_guest(2);
+        assert!(matches!(
+            guest.apply_host_frame(HostCollabFrame::SnapshotChunk {
+                chunk_index: 0,
+                entries: vec![snapshot_entry("short")],
+                is_final: true,
+            }),
+            Err(CollabError::Protocol(_))
+        ));
+        assert!(guest.pending_entries.is_empty());
+        assert!(guest.drain_outbound().is_empty());
+
+        assert!(matches!(
+            guest.apply_host_frame(HostCollabFrame::SnapshotChunk {
+                chunk_index: 0,
+                entries: vec![
+                    snapshot_entry("one"),
+                    snapshot_entry("two"),
+                    snapshot_entry("three"),
+                ],
+                is_final: true,
+            }),
+            Err(CollabError::CapacityExceeded(_))
+        ));
+        assert!(guest.pending_entries.is_empty());
+
+        guest
+            .apply_host_frame(HostCollabFrame::SnapshotChunk {
+                chunk_index: 0,
+                entries: vec![snapshot_entry("one")],
+                is_final: false,
+            })
+            .unwrap();
+        let _ack = guest.drain_outbound();
+        let events = guest
+            .apply_host_frame(HostCollabFrame::SnapshotChunk {
+                chunk_index: 1,
+                entries: vec![snapshot_entry("two")],
+                is_final: true,
+            })
+            .unwrap();
+        assert_eq!(guest.phase(), GuestSyncPhase::Live);
+        assert_eq!(guest.entries().len(), 2);
+        assert!(matches!(
+            events.as_slice(),
+            [GuestEvent::SnapshotReady { entry_count: 2, .. }]
+        ));
     }
 }

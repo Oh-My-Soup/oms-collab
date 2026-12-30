@@ -401,3 +401,50 @@ async fn ssrf_guard_rejects_mismatched_dns_ports_and_blocks_non_localhost_loopba
         })
     ));
 }
+
+#[test]
+fn url_userinfo_and_fragments_redact_without_losing_safe_ipv6_url_components() {
+    let raw = "request https://alice:password123@[2606:2800:220:1::1]:8443/path?q=safe#FragmentSecret0123456789 failed";
+    let redacted = PayloadRedactor::new().redact_str(raw).unwrap();
+    assert!(redacted.redacted);
+    assert!(!redacted.value.contains("alice:password123"));
+    assert!(!redacted.value.contains("FragmentSecret0123456789"));
+    assert!(
+        redacted
+            .value
+            .contains("https://[REDACTED]@[2606:2800:220:1::1]:8443/path?q=safe#[REDACTED]")
+    );
+
+    let diagnostic = scrub_diagnostic_text(raw);
+    assert!(!diagnostic.contains("alice:password123"));
+    assert!(!diagnostic.contains("FragmentSecret0123456789"));
+    assert!(
+        diagnostic
+            .contains("https://[REDACTED]@[2606:2800:220:1::1]:8443/path?q=safe#[REDACTED]")
+    );
+}
+
+#[test]
+fn oversized_pem_chunk_rules_are_reserved_atomically_at_rule_capacity() {
+    let mut input = String::new();
+    for idx in 0..(MAX_REDACTION_RULES - 1) {
+        writeln!(
+            input,
+            "-----BEGIN PRIVATE KEY-----\nsmall-key-{idx:04}-unique\n-----END PRIVATE KEY-----"
+        )
+        .unwrap();
+    }
+    let large_body = format!("large-start-{}-large-end", "Q".repeat(5_000));
+    write!(
+        input,
+        "-----BEGIN RSA PRIVATE KEY-----\n{large_body}\n-----END RSA PRIVATE KEY-----"
+    )
+    .unwrap();
+
+    let output = PayloadRedactor::new().redact_str(&input).unwrap();
+    assert!(output.redacted);
+    assert!(!output.value.contains("BEGIN PRIVATE KEY"));
+    assert!(!output.value.contains("BEGIN RSA PRIVATE KEY"));
+    assert!(!output.value.contains("large-start-"));
+    assert!(!output.value.contains("-large-end"));
+}

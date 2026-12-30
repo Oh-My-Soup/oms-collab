@@ -134,7 +134,7 @@ pub fn normalize_relay_base_url(relay_url: &str) -> Result<Url, CollabError> {
             "relay URL must not be empty".to_owned(),
         ));
     }
-    let parsed = Url::parse(trimmed)
+    let mut parsed = Url::parse(trimmed)
         .map_err(|_| CollabError::InvalidLink("invalid relay URL syntax".to_owned()))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(CollabError::InvalidLink(
@@ -155,15 +155,17 @@ pub fn normalize_relay_base_url(relay_url: &str) -> Result<Url, CollabError> {
             )));
         }
     };
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| CollabError::InvalidLink("relay URL is missing host".to_owned()))?;
-    let port_part = parsed
-        .port()
-        .map_or_else(String::new, |port| format!(":{port}"));
-    let path = parsed.path().trim_end_matches('/');
-    Url::parse(&format!("{scheme}://{host}{port_part}{path}"))
-        .map_err(|_| CollabError::InvalidLink("failed to normalize relay URL".to_owned()))
+    if parsed.host_str().is_none() {
+        return Err(CollabError::InvalidLink(
+            "relay URL is missing host".to_owned(),
+        ));
+    }
+    parsed
+        .set_scheme(scheme)
+        .map_err(|_| CollabError::InvalidLink("failed to normalize relay URL".to_owned()))?;
+    let normalized_path = parsed.path().trim_end_matches('/').to_owned();
+    parsed.set_path(&normalized_path);
+    Ok(parsed)
 }
 
 /// Format a compact collab link (`<room_id>#<secret>` for the default relay, or
@@ -198,7 +200,7 @@ fn format_collab_link_inner(
 ) -> Result<Zeroizing<String>, CollabError> {
     let normalized = normalize_relay_base_url(relay_url)?;
     let secret = encode_link_secret(room_key, write_token, auth);
-    if normalized.as_str() == DEFAULT_RELAY_URL {
+    if normalized.as_str().trim_end_matches('/') == DEFAULT_RELAY_URL {
         return Ok(Zeroizing::new(format!("{room_id}#{}", secret.as_str())));
     }
     Ok(Zeroizing::new(format!(
@@ -273,7 +275,7 @@ fn format_collab_web_link_inner(
     }
     let normalized = normalize_relay_base_url(relay_url)?;
     let secret = encode_link_secret(room_key, write_token, auth);
-    let inner = if normalized.as_str() == DEFAULT_RELAY_URL {
+    let inner = if normalized.as_str().trim_end_matches('/') == DEFAULT_RELAY_URL {
         format!("{room_id}.{}", secret.as_str())
     } else {
         format!(
@@ -380,17 +382,11 @@ fn parse_collab_link_inner(raw: &str, depth: u8) -> Result<CollabLink, CollabErr
 
     let room_id = CollabRoomId::parse(room_str)?;
     let (room_key, write_token, auth) = decode_link_secret(secret_str)?;
-    let base_input = format!(
-        "{}://{}{}{prefix}",
-        parsed.scheme(),
-        parsed
-            .host_str()
-            .ok_or_else(|| CollabError::InvalidLink("collab link missing host".to_owned()))?,
-        parsed
-            .port()
-            .map_or_else(String::new, |port| format!(":{port}"))
-    );
-    let normalized_base = normalize_relay_base_url(&base_input)?;
+    let mut base_url = parsed.clone();
+    base_url.set_fragment(None);
+    base_url.set_query(None);
+    base_url.set_path(prefix);
+    let normalized_base = normalize_relay_base_url(base_url.as_str())?;
     let relay_room_url = Url::parse(&format!(
         "{}/r/{room_id}",
         normalized_base.as_str().trim_end_matches('/')
