@@ -505,18 +505,18 @@ impl CollabHost {
     }
 
     /// Drain queued broadcast envelopes that are causally safe to release without overtaking any
-    /// undrained per-peer `Rekey` frames.
+    /// undrained per-peer broadcast-key installation (`Welcome` or `Rekey`).
     ///
-    /// While any active peer still has an undrained `Rekey` envelope, broadcasts sealed at or
-    /// after that rotation barrier remain buffered until every required peer `Rekey` has been
+    /// While an active peer still has an undrained key-install envelope, broadcasts sealed at or
+    /// after that installation barrier remain buffered until the required peer envelope has been
     /// drained via [`Self::drain_peer_outbound`] or [`Self::drain_outbound`].
     pub fn drain_broadcast_outbound(&mut self) -> Vec<RelayEnvelopeDelivery> {
-        let rekey_barrier = self.earliest_pending_rekey_order();
+        let key_install_barrier = self.earliest_key_install_barrier_order();
         let mut ready: Vec<QueuedDelivery> = Vec::new();
         let mut held: VecDeque<QueuedBroadcast> = VecDeque::new();
 
         while let Some(item) = self.broadcast_queue.pop_front() {
-            if rekey_barrier.is_none_or(|barrier| item.queued.enqueue_order < barrier) {
+            if key_install_barrier.is_none_or(|barrier| item.queued.enqueue_order < barrier) {
                 ready.push(item.queued);
             } else {
                 held.push_back(item);
@@ -525,7 +525,9 @@ impl CollabHost {
         self.broadcast_queue = held;
 
         if let Some(pending_state) = self.pending_revocation_state.take() {
-            if rekey_barrier.is_none_or(|barrier| pending_state.queued.enqueue_order < barrier) {
+            if key_install_barrier
+                .is_none_or(|barrier| pending_state.queued.enqueue_order < barrier)
+            {
                 ready.push(pending_state.queued);
             } else {
                 self.pending_revocation_state = Some(pending_state);
@@ -770,10 +772,10 @@ impl CollabHost {
         Ok(())
     }
 
-    fn earliest_pending_rekey_order(&self) -> Option<u64> {
+    fn earliest_key_install_barrier_order(&self) -> Option<u64> {
         self.peer_sessions
             .values()
-            .filter_map(PeerSession::earliest_pending_rekey_order)
+            .filter_map(PeerSession::earliest_key_install_barrier_order)
             .min()
     }
 

@@ -25,10 +25,13 @@ pub(super) struct QueuedDelivery {
     pub(super) delivery: RelayEnvelopeDelivery,
 }
 
-/// Outbound peer-unicast envelope tagged with whether it is a coalescible `Rekey` frame.
+/// Outbound peer-unicast envelope tagged with key-install ordering and whether it is a
+/// coalescible `Rekey` frame.
 #[derive(Debug, Clone)]
 pub(super) struct QueuedPeerDelivery {
     pub(super) is_rekey: bool,
+    /// Earliest broadcast enqueue order that must wait for this key installation to drain.
+    pub(super) key_install_barrier_order: Option<u64>,
     pub(super) queued: QueuedDelivery,
 }
 
@@ -147,7 +150,7 @@ pub(super) struct PeerSession {
     pub(super) outbound_queue: VecDeque<QueuedPeerDelivery>,
     /// Coalesced `O(1)` rekey slot ensuring revocation rekey delivery succeeds even when
     /// `outbound_queue` is temporarily full (`CS-37`).
-    pub(super) pending_rekey: Option<QueuedDelivery>,
+    pub(super) pending_rekey: Option<QueuedPeerDelivery>,
     pub(super) pending_snapshot: Option<PendingSnapshotStream>,
 }
 
@@ -167,17 +170,19 @@ impl PeerSession {
             .count()
     }
 
-    /// Earliest host `enqueue_order` among any undrained `Rekey` envelopes queued for this peer
-    /// (in either `outbound_queue` or the `O(1)` `pending_rekey` slot).
-    pub(super) fn earliest_pending_rekey_order(&self) -> Option<u64> {
-        let queued_rekey = self
+    /// Earliest broadcast enqueue order blocked by any undrained broadcast-key installation
+    /// queued for this peer (in either `outbound_queue` or the `O(1)` `pending_rekey` slot).
+    pub(super) fn earliest_key_install_barrier_order(&self) -> Option<u64> {
+        let queued_install = self
             .outbound_queue
             .iter()
-            .filter(|item| item.is_rekey)
-            .map(|item| item.queued.enqueue_order)
+            .filter_map(|item| item.key_install_barrier_order)
             .min();
-        let overflow_rekey = self.pending_rekey.as_ref().map(|item| item.enqueue_order);
-        match (queued_rekey, overflow_rekey) {
+        let overflow_install = self
+            .pending_rekey
+            .as_ref()
+            .and_then(|item| item.key_install_barrier_order);
+        match (queued_install, overflow_install) {
             (Some(first), Some(second)) => Some(first.min(second)),
             (Some(order), None) | (None, Some(order)) => Some(order),
             (None, None) => None,
@@ -189,11 +194,14 @@ impl PeerSession {
     pub(super) fn replace_rekey(&mut self, rekey: QueuedDelivery, max_outbound_queue: usize) {
         self.outbound_queue.retain(|item| !item.is_rekey);
         self.pending_rekey = None;
+        let barrier_order = rekey.enqueue_order;
+        let rekey = QueuedPeerDelivery {
+            is_rekey: true,
+            key_install_barrier_order: Some(barrier_order),
+            queued: rekey,
+        };
         if self.outbound_queue.len() < max_outbound_queue {
-            self.outbound_queue.push_back(QueuedPeerDelivery {
-                is_rekey: true,
-                queued: rekey,
-            });
+            self.outbound_queue.push_back(rekey);
         } else {
             self.pending_rekey = Some(rekey);
         }
@@ -207,7 +215,7 @@ impl PeerSession {
             .map(|item| item.queued)
             .collect();
         if let Some(rekey) = self.pending_rekey.take() {
-            drained.push(rekey);
+            drained.push(rekey.queued);
             drained.sort_by_key(|item| item.enqueue_order);
         }
         drained

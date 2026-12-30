@@ -152,6 +152,8 @@ impl CollabHost {
         let welcome_state = self.projected_session_state(&participant)?;
 
         // Seal Welcome + initial ack-paced chunk window locally before committing admission.
+        // Carry key-install metadata beside each prepared delivery so split drains do not infer
+        // broadcast barriers from queue position or call order.
         let mut initial_deliveries = VecDeque::new();
         let welcome_env = self.seal_peer_unicast_envelope(
             &mut h2g_cipher,
@@ -167,7 +169,7 @@ impl CollabHost {
             },
             false,
         )?;
-        initial_deliveries.push_back(RelayEnvelopeDelivery::to_peer(peer_id, welcome_env)?);
+        initial_deliveries.push_back((RelayEnvelopeDelivery::to_peer(peer_id, welcome_env)?, true));
 
         while pending_snapshot.can_send_more()
             && initial_deliveries.len() < self.config.max_outbound_queue
@@ -185,7 +187,8 @@ impl CollabHost {
                 },
                 true,
             )?;
-            initial_deliveries.push_back(RelayEnvelopeDelivery::to_peer(peer_id, chunk_env)?);
+            initial_deliveries
+                .push_back((RelayEnvelopeDelivery::to_peer(peer_id, chunk_env)?, false));
             pending_snapshot.mark_front_sent()?;
         }
 
@@ -198,9 +201,10 @@ impl CollabHost {
             .ok_or(CollabError::SequenceExhausted)?;
         let mut order = self.next_enqueue_order;
         let mut queued = VecDeque::with_capacity(initial_deliveries.len());
-        for delivery in initial_deliveries {
+        for (delivery, installs_broadcast_key) in initial_deliveries {
             queued.push_back(QueuedPeerDelivery {
                 is_rekey: false,
+                key_install_barrier_order: installs_broadcast_key.then_some(order),
                 queued: QueuedDelivery {
                     enqueue_order: order,
                     delivery,
@@ -409,6 +413,7 @@ impl CollabHost {
             let delivery = RelayEnvelopeDelivery::to_peer(peer_id, chunk_env)?;
             session.outbound_queue.push_back(QueuedPeerDelivery {
                 is_rekey: false,
+                key_install_barrier_order: None,
                 queued: QueuedDelivery {
                     enqueue_order: order,
                     delivery,

@@ -547,6 +547,120 @@ async fn relay_separates_host_unicast_from_broadcast_and_protects_control_write_
     assert_eq!(controller.entries().len(), 2);
 }
 
+#[tokio::test]
+async fn split_broadcast_drain_waits_for_welcome_installation_and_snapshot_boundary() {
+    let broker = Arc::new(InMemoryRelayBroker::new());
+    let resolver = Arc::new(StaticDnsResolver::new().with_record(
+        "relay.example.test",
+        vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+    ));
+    let relay = CollabRelayClient::new(
+        broker.clone(),
+        SsrfGuard::with_resolver(SsrfPolicy::strict(), resolver),
+        CollabRelayConfig::new("wss://relay.example.test"),
+    )
+    .unwrap();
+
+    let mut host = new_host(CollabRole::Control);
+    let room_id = host.room_id().clone();
+    relay.open_room(&room_id).await.unwrap();
+
+    let mut guest = CollabGuest::connect(
+        host.invite_link(CollabRole::ViewOnly).unwrap(),
+        CollabGuestConfig::new(2, "joining-viewer").unwrap(),
+    )
+    .unwrap();
+    for hello in guest.drain_outbound() {
+        relay.send_envelope(&room_id, &hello).await.unwrap();
+    }
+
+    let host_hello = relay
+        .poll_envelopes_for_host(&room_id, 0, 16)
+        .await
+        .unwrap();
+    assert_eq!(host_hello.envelopes.len(), 1);
+    host.handle_sealed_guest_envelope(
+        &host_hello.envelopes[0],
+        &[sample_entry("snapshot-entry", "snapshot boundary")],
+    )
+    .unwrap();
+
+    host.broadcast_entry(&sample_entry("live-entry", "queued after admission"))
+        .unwrap();
+
+    // A split relay pump that drains broadcasts first must publish nothing until this peer's
+    // Welcome installs the broadcast key. Before the fix this returned the live broadcast, and
+    // the newly admitted peer polled ciphertext it could not decrypt.
+    assert!(
+        host.drain_broadcast_outbound().is_empty(),
+        "undrained Welcome must hold post-admission broadcasts"
+    );
+    let premature_poll = relay
+        .poll_envelopes_for_peer(&room_id, 2, 0, 16)
+        .await
+        .unwrap();
+    assert!(
+        premature_poll.envelopes.is_empty(),
+        "relay must expose no broadcast before Welcome"
+    );
+
+    let peer_deliveries = host.drain_peer_outbound(2);
+    assert_eq!(peer_deliveries.len(), 2);
+    for delivery in &peer_deliveries {
+        assert_eq!(delivery.target, RelayDeliveryTarget::Peer { peer_id: 2 });
+        relay.send_envelope(&room_id, delivery).await.unwrap();
+    }
+
+    let broadcast_deliveries = host.drain_broadcast_outbound();
+    assert_eq!(broadcast_deliveries.len(), 1);
+    assert_eq!(
+        broadcast_deliveries[0].target,
+        RelayDeliveryTarget::Broadcast
+    );
+    relay
+        .send_envelope(&room_id, &broadcast_deliveries[0])
+        .await
+        .unwrap();
+
+    let guest_batch = relay
+        .poll_envelopes_for_peer(&room_id, 2, premature_poll.next_cursor, 16)
+        .await
+        .unwrap();
+    assert_eq!(guest_batch.envelopes.len(), 3);
+
+    let mut events = Vec::new();
+    for envelope in &guest_batch.envelopes {
+        events.extend(guest.handle_sealed_host_envelope(envelope).unwrap());
+    }
+    assert_eq!(guest.phase(), GuestSyncPhase::Live);
+    assert_eq!(
+        guest
+            .entries()
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["snapshot-entry", "live-entry"]
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [
+            GuestEvent::SnapshotReady { entry_count: 1, .. },
+            GuestEvent::EntryAppended(entry)
+        ] if entry.id == "live-entry"
+    ));
+
+    let posted = broker.posted_frames(&room_id);
+    assert_eq!(
+        posted.iter().map(|frame| frame.target).collect::<Vec<_>>(),
+        vec![
+            RelayDeliveryTarget::Host,
+            RelayDeliveryTarget::Peer { peer_id: 2 },
+            RelayDeliveryTarget::Peer { peer_id: 2 },
+            RelayDeliveryTarget::Broadcast,
+        ]
+    );
+}
+
 #[test]
 fn view_only_guest_cannot_spoof_host_frames_or_control_peer_identities() {
     let mut host = new_host(CollabRole::Control);
