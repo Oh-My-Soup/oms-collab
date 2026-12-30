@@ -737,11 +737,11 @@ async fn gist_create_accepts_bounded_echoed_content_while_relay_cap_stays_64kib(
     let bundle = SharePackager::default()
         .package(&minimal_snapshot(Vec::new()), ShareBudget::Gist5MiB)
         .unwrap();
-    let published = publisher
+    let publication = publisher
         .publish(bundle, SharePublishTarget::Gist)
         .await
         .unwrap();
-    assert_eq!(published.link.share_id(), gist_id);
+    assert_eq!(publication.link.share_id(), gist_id);
     assert_eq!(broker.take_calls().len(), 1);
     assert_eq!(MAX_SHARE_PUBLISH_RESPONSE_BYTES, 64 * 1024);
 }
