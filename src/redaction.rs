@@ -390,6 +390,9 @@ impl RuleCollector {
         if self.fatal_error.is_some() || span.len() < MIN_REDACTED_SECRET_BYTES {
             return;
         }
+        if span == REDACTED_MARKER.as_bytes() {
+            return;
+        }
         if span.len() > MAX_CHUNKED_SECRET_SPAN_BYTES {
             self.fatal_error = Some(CollabError::RedactionFailed(format!(
                 "detected secret span of {} bytes exceeds chunked redaction ceiling of {MAX_CHUNKED_SECRET_SPAN_BYTES} bytes",
