@@ -791,8 +791,8 @@ mod tests {
             }),
             Err(CollabError::Protocol(_))
         ));
-        assert!(guest.pending_entries.is_empty());
-        assert!(guest.drain_outbound().is_empty());
+        assert_eq!(guest.pending_entries.len(), 0);
+        assert_eq!(guest.drain_outbound().len(), 0);
 
         guest
             .apply_host_frame(HostCollabFrame::SnapshotChunk {
@@ -811,7 +811,7 @@ mod tests {
             Err(CollabError::Protocol(_))
         ));
         assert_eq!(guest.pending_entries, vec![snapshot_entry("first")]);
-        assert!(guest.drain_outbound().is_empty());
+        assert_eq!(guest.drain_outbound().len(), 0);
     }
 
     #[test]
@@ -825,8 +825,8 @@ mod tests {
             }),
             Err(CollabError::Protocol(_))
         ));
-        assert!(guest.pending_entries.is_empty());
-        assert!(guest.drain_outbound().is_empty());
+        assert_eq!(guest.pending_entries.len(), 0);
+        assert_eq!(guest.drain_outbound().len(), 0);
 
         assert!(matches!(
             guest.apply_host_frame(HostCollabFrame::SnapshotChunk {
@@ -840,7 +840,7 @@ mod tests {
             }),
             Err(CollabError::CapacityExceeded(_))
         ));
-        assert!(guest.pending_entries.is_empty());
+        assert_eq!(guest.pending_entries.len(), 0);
 
         guest
             .apply_host_frame(HostCollabFrame::SnapshotChunk {
